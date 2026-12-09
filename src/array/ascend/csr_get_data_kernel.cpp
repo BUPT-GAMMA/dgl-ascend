@@ -1,30 +1,27 @@
-#include "kernel_operator.h"
+#include "csr_query_kernel.h"
 using namespace AscendC;
+using csr_kernel::SyncPipe;
 
 namespace {
 // Prefetch a group of independent rows before waiting for MTE2. All query and
 // result transfers are contiguous DMAs; no scalar GM output stores are used.
-constexpr uint32_t kQueries = 512;
-constexpr uint32_t kBatch = 64;
-constexpr uint32_t kRow = 128;
 constexpr uint32_t kPtrLimit = 12288;
 
-template <typename T>
-__aicore__ inline void Load(LocalTensor<T> dst, GlobalTensor<T> src,
-                            uint64_t pos, uint32_t size) {
-  DataCopyExtParams cp{1, static_cast<uint32_t>(size * sizeof(T)), 0, 0, 0};
-  DataCopyPadExtParams<T> pad{false, 0, 0, 0};
-  DataCopyPad(dst, src[pos], cp, pad);
-}
+using csr_kernel::Load;
 
 template <typename IdT, typename OutT, bool Weighted>
 class KernelLookup {
  public:
+  // The 32-bit row tiles fit a larger batch in UB. The wide path retains
+  // its smaller batch and full-width row and column comparisons.
+  static constexpr uint32_t kBatch = sizeof(IdT) == 4 ? 128 : 64;
+  static constexpr uint32_t kQueries = 512;
+  static constexpr uint32_t kRow = csr_kernel::kRowHead;
   __aicore__ inline void Init(
       GM_ADDR ptr, GM_ADDR idx, GM_ADDR data, GM_ADDR rows, GM_ADDR cols,
       GM_ADDR weights, GM_ADDR out, GM_ADDR status, uint32_t num_rows, uint64_t num_cols,
       uint64_t count, uint32_t row_stride, uint32_t col_stride,
-      uint32_t has_data, uint32_t sorted, uint64_t filler, TPipe* pipe) {
+      uint32_t has_data, uint32_t sorted, uint32_t status_stride, uint64_t filler, TPipe* pipe) {
     ptr_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdT*>(ptr));
     idx_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdT*>(idx));
     data_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdT*>(data));
@@ -34,6 +31,7 @@ class KernelLookup {
     out_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ OutT*>(out));
     status_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(status));
     pipe->InitBuffer(status_buf_, 32);
+    status_stride_ = status_stride;
     num_rows_ = num_rows; num_cols_ = num_cols; count_ = count;
     row_stride_ = row_stride; col_stride_ = col_stride;
     has_data_ = has_data; sorted_ = sorted; filler_ = static_cast<OutT>(filler);
@@ -48,18 +46,28 @@ class KernelLookup {
     pipe->InitBuffer(row_buf_, kBatch * kRow * sizeof(IdT));
     pipe->InitBuffer(start_buf_, kBatch * sizeof(IdT));
     pipe->InitBuffer(end_buf_, kBatch * sizeof(IdT));
-    pipe->InitBuffer(mask_lo_buf_, kBatch * 32);
-    pipe->InitBuffer(mask_hi_buf_, sizeof(IdT) == 8 ? kBatch * 32 : 32);
+    heads_.Init(pipe);
+    tail_.Init(pipe);
     pipe->InitBuffer(eid_buf_, kBatch * 32);
     pipe->InitBuffer(value_buf_, Weighted ? kBatch * 32 : 32);
     pipe->InitBuffer(field_offsets_buf_, kBatch * sizeof(OutT));
-    if constexpr (sizeof(IdT) == 4) {
-      pipe->InitBuffer(col_seed_buf_, kBatch * 8 * sizeof(int32_t));
-      pipe->InitBuffer(batch_mask_buf_, kBatch * kRow / 8);
-    }
   }
 
   __aicore__ inline void Process() {
+    const bool contiguous = cache_ptr_ && row_stride_ && col_stride_;
+    // Specialize the inner loop once per launch for broadcasting and explicit edge IDs.
+    if (has_data_) {
+      if (contiguous) ProcessQueries<true, true>();
+      else ProcessQueries<false, true>();
+    } else {
+      if (contiguous) ProcessQueries<true, false>();
+      else ProcessQueries<false, false>();
+    }
+  }
+
+ private:
+  template <bool Contiguous, bool ExplicitIds>
+  __aicore__ inline void ProcessQueries() {
     if (begin_ >= end_) { WriteStatus(0); return; }
     uint64_t error = 0;
     auto pointers = ptr_buf_.Get<IdT>();
@@ -73,157 +81,208 @@ class KernelLookup {
     auto value_slots = value_buf_.Get<OutT>();
     auto offsets = field_offsets_buf_.Get<uint32_t>();
     constexpr uint32_t out_words = sizeof(OutT) / 4;
-    for (uint32_t i = 0; i < kBatch; ++i) {
+    const uint32_t slots = end_ - begin_ < kBatch ? end_ - begin_ : kBatch;
+    for (uint32_t i = 0; i < slots; ++i) {
       offsets.SetValue(i * out_words, i * 32);
       if constexpr (out_words == 2) offsets.SetValue(i * out_words + 1, i * 32 + 4);
     }
-    if (cache_ptr_) {
+    const bool row_vector = Contiguous || row_stride_;
+    const bool col_vector = Contiguous || col_stride_;
+    const bool local_pointers = Contiguous || cache_ptr_;
+    csr_kernel::QueryRows<IdT> matrix{ptr_gm_, idx_gm_, pointers, num_rows_, num_cols_,
+                                     local_pointers, bool(sorted_)};
+    if (local_pointers) {
       Load(pointers, ptr_gm_, 0, num_rows_ + 1);
-      SetFlag<HardEvent::MTE2_S>(0); WaitFlag<HardEvent::MTE2_S>(0);
+      SyncPipe<HardEvent::MTE2_S>();
     }
     for (uint64_t base = begin_; base < end_; base += kQueries) {
       const uint32_t n = end_ - base < kQueries ? end_ - base : kQueries;
-      SetFlag<HardEvent::S_MTE2>(0); WaitFlag<HardEvent::S_MTE2>(0);
-      Load(rows, rows_gm_, row_stride_ ? base : 0, row_stride_ ? n : 1);
-      Load(cols, cols_gm_, col_stride_ ? base : 0, col_stride_ ? n : 1);
-      SetFlag<HardEvent::MTE2_S>(0); WaitFlag<HardEvent::MTE2_S>(0);
-      for (uint32_t batch = 0; batch < n; batch += kBatch) {
+      SyncPipe<HardEvent::S_MTE2>();
+      Load(rows, rows_gm_, row_vector ? base : 0, row_vector ? n : 1);
+      Load(cols, cols_gm_, col_vector ? base : 0, col_vector ? n : 1);
+      SyncPipe<HardEvent::MTE2_S>();
+      const bool common = LookupCommonRow(base, n, rows, cols, pointers, result, error);
+      for (uint32_t batch = common ? n : 0; batch < n; batch += kBatch) {
         const uint32_t qn = n - batch < kBatch ? n - batch : kBatch;
-        SetFlag<HardEvent::S_MTE2>(0); WaitFlag<HardEvent::S_MTE2>(0);
+        SyncPipe<HardEvent::S_MTE2>();
         for (uint32_t i = 0; i < qn; ++i) {
-          const IdT r = rows.GetValue(row_stride_ ? batch + i : 0);
-          const IdT c = cols.GetValue(col_stride_ ? batch + i : 0);
-          IdT start = 0, stop = 0;
-          const bool valid_row = r >= 0 && static_cast<uint64_t>(r) < num_rows_;
-          const bool valid_col = c >= 0 && static_cast<uint64_t>(c) < num_cols_;
-          if ((!valid_row || !valid_col) && !error) {
-            // Preserve row-before-column checking; read the offending ID on
-            // the host only after an error has been reported by the NPU.
-            error = 2 * (base + batch + i) + (valid_row ? 2 : 1);
-          }
-          if (valid_row && valid_col) {
-            start = cache_ptr_ ? pointers.GetValue(r) : ptr_gm_.GetValue(r);
-            stop = cache_ptr_ ? pointers.GetValue(r + 1) : ptr_gm_.GetValue(r + 1);
-          }
-          starts.SetValue(i, start); ends.SetValue(i, stop);
-          const uint64_t degree = static_cast<uint64_t>(stop - start);
-          if (degree && !(sorted_ && degree > kRow)) {
-            Load(row_data[i * kRow], idx_gm_, start,
-                 degree < kRow ? static_cast<uint32_t>(degree) : kRow);
-          }
+          const IdT r = rows.GetValue(row_vector ? batch + i : 0);
+          const IdT c = cols.GetValue(col_vector ? batch + i : 0);
+          matrix.LoadHead(r, c, base + batch + i, row_data[i * kRow], starts, ends, i, error);
         }
-        SetFlag<HardEvent::MTE2_S>(0); WaitFlag<HardEvent::MTE2_S>(0);
-        SetFlag<HardEvent::MTE2_V>(0); WaitFlag<HardEvent::MTE2_V>(0);
-        SetFlag<HardEvent::S_V>(0); WaitFlag<HardEvent::S_V>(0);
-        if constexpr (sizeof(IdT) == 4) {
-          auto seed = col_seed_buf_.Get<int32_t>();
-          if (col_stride_) {
-            Brcb(seed, cols[batch], static_cast<uint8_t>((qn + 7) / 8),
-                 BrcbRepeatParams{1, 8});
-          } else {
-            Duplicate<int32_t>(seed, cols.GetValue(0), kBatch * 8);
-          }
-          PipeBarrier<PIPE_V>();
-          BinaryRepeatParams repeat;
-          repeat.src0BlkStride = 1; repeat.src1BlkStride = 0;
-          repeat.src0RepStride = kRow / 8; repeat.src1RepStride = 1;
-          auto mask = batch_mask_buf_.Get<uint8_t>();
-          Compare(mask, row_data, seed, CMPMODE::EQ, uint64_t(64),
-                  static_cast<uint8_t>(qn), repeat);
-          Compare(mask[kBatch * 8], row_data[64], seed, CMPMODE::EQ,
-                  uint64_t(64), static_cast<uint8_t>(qn), repeat);
-        } else {
-          for (uint32_t i = 0; i < qn; ++i) {
-            const IdT degree = ends.GetValue(i) - starts.GetValue(i);
-            if (degree > 0 && !(sorted_ && degree > kRow)) {
-              MakeMask(i, cols.GetValue(col_stride_ ? batch + i : 0),
-                       degree < kRow ? degree : kRow);
-            }
-          }
-        }
-        SetFlag<HardEvent::V_S>(0); WaitFlag<HardEvent::V_S>(0);
-        Duplicate<int32_t>(eid_buf_.Get<int32_t>(), -1, kBatch * 32 / 4);
+        SyncPipe<HardEvent::MTE2_S>();
+        SyncPipe<HardEvent::MTE2_V>();
+        SyncPipe<HardEvent::S_V>();
+        heads_.CompareRows(row_data, cols[col_vector ? batch : 0], qn, col_vector);
+        SyncPipe<HardEvent::V_S>();
+        if constexpr (!Weighted && !ExplicitIds) {
+          Duplicate<int32_t>(result.template ReinterpretCast<int32_t>()[batch * out_words], -1, qn * out_words);
+        } else if constexpr (!Weighted || ExplicitIds)
+          Duplicate<int32_t>(eid_buf_.Get<int32_t>(), -1, kBatch * 32 / 4);
         if constexpr (Weighted) FillValues(value_slots);
-        SetFlag<HardEvent::V_MTE2>(0); WaitFlag<HardEvent::V_MTE2>(0);
-        SetFlag<HardEvent::V_S>(0); WaitFlag<HardEvent::V_S>(0);
+        SyncPipe<HardEvent::V_MTE2>();
+        SyncPipe<HardEvent::V_S>();
         for (uint32_t i = 0; i < qn; ++i) {
           const IdT start = starts.GetValue(i), stop = ends.GetValue(i);
-          const IdT c = stop - start > kRow
-              ? cols.GetValue(col_stride_ ? batch + i : 0) : IdT(0);
+          const uint32_t take = stop - start < kRow ? stop - start : kRow;
+          if (!take) continue;
           IdT found = -1;
-          if (sorted_ && static_cast<uint64_t>(stop - start) > kRow) {
+          if (sorted_ && stop - start > kRow) {
+            const IdT c = cols.GetValue(col_vector ? batch + i : 0);
             // lower_bound preserves the first occurrence in a multigraph.
-            IdT lo = start, hi = stop;
-            while (lo < hi) {
-              const IdT mid = lo + (hi - lo) / 2;
-              if (idx_gm_.GetValue(mid) < c) lo = mid + 1;
-              else hi = mid;
-            }
+            const IdT lo = csr_kernel::ColumnBound<false>(idx_gm_, start, stop, c);
             if (lo < stop && idx_gm_.GetValue(lo) == c) found = lo;
           } else {
-            for (IdT tile = start; tile < stop; tile += kRow) {
-              const uint32_t take = stop - tile < kRow ? stop - tile : kRow;
-              if (tile != start) {
-                SetFlag<HardEvent::S_MTE2>(0); WaitFlag<HardEvent::S_MTE2>(0);
-                Load(row_data[i * kRow], idx_gm_, tile, take);
-                SetFlag<HardEvent::MTE2_V>(0); WaitFlag<HardEvent::MTE2_V>(0);
-                SetFlag<HardEvent::S_V>(0); WaitFlag<HardEvent::S_V>(0);
-                MakeMask(i, c, take);
-                SetFlag<HardEvent::V_S>(0); WaitFlag<HardEvent::V_S>(0);
-              }
-              int32_t match;
-              if constexpr (sizeof(IdT) == 4) {
-                match = tile == start ? FirstBatchMatch(i, take) : FirstMatch(i, take);
-              } else {
-                match = FirstMatch(i, take);
-              }
-              if (match >= 0) found = tile + match;
-              if (found >= 0) break;
-            }
+            const int32_t match = heads_.First(i, take);
+            if (match >= 0) found = start + match;
+            if (found < 0 && stop - start > kRow)
+              found = SearchTail(start + take, stop,
+                                 cols.GetValue(col_vector ? batch + i : 0));
           }
           if (found >= 0) {
-            if (has_data_) {
+            if constexpr (ExplicitIds) {
               Load(eid_slots[i * (32 / sizeof(IdT))], data_gm_, found, 1);
+            } else if constexpr (Weighted) {
+              Load(value_slots[i * (32 / sizeof(OutT))], weights_gm_, found, 1);
             } else {
-              eid_slots.SetValue(i * (32 / sizeof(IdT)), found);
+              result.SetValue(batch + i, found);
             }
           }
         }
-        SetFlag<HardEvent::MTE2_S>(0); WaitFlag<HardEvent::MTE2_S>(0);
-        if constexpr (Weighted) {
+        if constexpr (Weighted && ExplicitIds) {
+          SyncPipe<HardEvent::MTE2_S>();
           for (uint32_t i = 0; i < qn; ++i) {
             const IdT eid = eid_slots.GetValue(i * (32 / sizeof(IdT)));
-            if (eid >= 0) {
+            if (eid >= 0)
               Load(value_slots[i * (32 / sizeof(OutT))], weights_gm_, eid, 1);
-            }
           }
         }
-        SetFlag<HardEvent::MTE2_V>(0); WaitFlag<HardEvent::MTE2_V>(0);
-        SetFlag<HardEvent::S_V>(0); WaitFlag<HardEvent::S_V>(0);
+        SyncPipe<HardEvent::MTE2_V>();
+        SyncPipe<HardEvent::S_V>();
         if constexpr (Weighted) {
           Gather(result.template ReinterpretCast<int32_t>()[batch * out_words],
                  value_slots.template ReinterpretCast<int32_t>(), offsets, 0, qn * out_words);
-        } else {
+        } else if constexpr (ExplicitIds) {
           Gather(result.template ReinterpretCast<int32_t>()[batch * out_words],
                  eid_slots.template ReinterpretCast<int32_t>(), offsets, 0, qn * out_words);
         }
-        SetFlag<HardEvent::V_S>(0); WaitFlag<HardEvent::V_S>(0);
+        SyncPipe<HardEvent::V_S>();
       }
-      SetFlag<HardEvent::S_MTE3>(0); WaitFlag<HardEvent::S_MTE3>(0);
+      SyncPipe<HardEvent::S_MTE3>();
       DataCopyExtParams cp{1, static_cast<uint32_t>(n * sizeof(OutT)), 0, 0, 0};
       DataCopyPad(out_gm_[base], result, cp);
-      SetFlag<HardEvent::MTE3_S>(0); WaitFlag<HardEvent::MTE3_S>(0);
+      SyncPipe<HardEvent::MTE3_S>();
     }
     WriteStatus(error);
   }
- private:
+  __aicore__ inline uint32_t HashColumn(IdT col, uint32_t mask) {
+    const uint64_t bits = static_cast<uint64_t>(col);
+    uint32_t hash = static_cast<uint32_t>(bits) ^ static_cast<uint32_t>(bits >> 32);
+    hash ^= hash >> 16;
+    hash *= 0x7feb352dU;
+    return (hash ^ (hash >> 15)) & mask;
+  }
+
+  __aicore__ inline uint32_t FindSlot(LocalTensor<IdT> keys, IdT col, uint32_t mask, IdT& key) {
+    uint32_t slot = HashColumn(col, mask);
+    for (;;) {
+      key = keys.GetValue(slot);
+      if (key == -1 || key == col) return slot;
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  // A broadcast or a run of identical rows shares one scan. Hash the query
+  // columns in UB so first matches are retained even for unsorted multigraphs.
+  __aicore__ inline bool LookupCommonRow(uint64_t base, uint32_t n,
+      LocalTensor<IdT> rows, LocalTensor<IdT> cols, LocalTensor<IdT> pointers,
+      LocalTensor<OutT> result, uint64_t& error) {
+    if (n < 32) return false;
+    const IdT row = rows.GetValue(0);
+    if (row_stride_) {
+      if (rows.GetValue(n - 1) != row) return false;
+      for (uint32_t i = 1; i + 1 < n; ++i)
+        if (rows.GetValue(i) != row) return false;
+    }
+    if (row < 0 || static_cast<uint64_t>(row) >= num_rows_) return false;
+    const IdT begin = cache_ptr_ ? pointers.GetValue(row) : ptr_gm_.GetValue(row);
+    const IdT end = cache_ptr_ ? pointers.GetValue(row + 1) : ptr_gm_.GetValue(row + 1);
+    // For a very long sorted row sparse probes use the ordinary lower_bound.
+    if (sorted_ && static_cast<uint64_t>(end - begin) > n * 8) return false;
+    uint32_t capacity = 64;
+    while (capacity < n * 2) capacity *= 2;
+    const uint32_t mask = capacity - 1;
+    auto keys = row_buf_.Get<IdT>();
+    auto matches = keys[capacity];
+    auto edges = keys[2 * capacity];
+    SyncPipe<HardEvent::S_V>();
+    Duplicate<int32_t>(keys.template ReinterpretCast<int32_t>(), -1,
+                       2 * capacity * sizeof(IdT) / 4);
+    SyncPipe<HardEvent::V_S>();
+    uint32_t unresolved = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      const IdT c = cols.GetValue(col_stride_ ? i : 0);
+      if (c < 0 || static_cast<uint64_t>(c) >= num_cols_) {
+        if (!error) error = 2 * (base + i) + 2;
+        rows.SetValue(i, -1);
+        continue;
+      }
+      IdT key;
+      const uint32_t slot = FindSlot(keys, c, mask, key);
+      if (key == -1) {
+        keys.SetValue(slot, c);
+        ++unresolved;
+      }
+      rows.SetValue(i, slot);
+    }
+    constexpr uint32_t tile = 1024;
+    for (IdT pos = begin; pos < end && unresolved;) {
+      const uint32_t width = end - pos < tile ? end - pos : tile;
+      SyncPipe<HardEvent::S_MTE2>();
+      Load(edges, idx_gm_, pos, width);
+      SyncPipe<HardEvent::MTE2_S>();
+      for (uint32_t j = 0; j < width && unresolved; ++j) {
+        const IdT col = edges.GetValue(j);
+        IdT key;
+        const uint32_t slot = FindSlot(keys, col, mask, key);
+        if (key != -1 && matches.GetValue(slot) == -1) {
+          matches.SetValue(slot, pos + j);
+          --unresolved;
+        }
+      }
+      pos += width;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      const IdT slot = rows.GetValue(i);
+      IdT eid = slot < 0 ? -1 : matches.GetValue(slot);
+      if (has_data_ && eid >= 0) eid = data_gm_.GetValue(eid);
+      if constexpr (Weighted)
+        result.SetValue(i, eid < 0 ? filler_ : weights_gm_.GetValue(eid));
+      else result.SetValue(i, eid);
+    }
+    return true;
+  }
+
+  __aicore__ inline IdT SearchTail(IdT begin, IdT end, IdT col) {
+    using Tail = csr_kernel::TailMatches<IdT>;
+    for (IdT pos = begin; pos < end;) {
+      const uint32_t n = end - pos < Tail::kScan ? end - pos : Tail::kScan;
+      tail_.Scan(row_buf_.Get<IdT>(), idx_gm_, pos, col, n);
+      for (uint32_t g = 0; g * Tail::kSpan < n; ++g) {
+        const uint64_t bits = tail_.Get(g, n);
+        if (bits) return pos + g * Tail::kSpan + GetSFFValue<1>(bits) / Tail::kWords;
+      }
+      pos += n;
+    }
+    return -1;
+  }
   __aicore__ inline void WriteStatus(uint64_t error) {
     auto status = status_buf_.Get<uint64_t>();
     status.SetValue(0, error);
-    SetFlag<HardEvent::S_MTE3>(0); WaitFlag<HardEvent::S_MTE3>(0);
+    SyncPipe<HardEvent::S_MTE3>();
     DataCopyExtParams cp{1, 8, 0, 0, 0};
-    DataCopyPad(status_gm_[GetBlockIdx()], status, cp);
-    SetFlag<HardEvent::MTE3_S>(0); WaitFlag<HardEvent::MTE3_S>(0);
+    DataCopyPad(status_gm_[GetBlockIdx() * status_stride_], status, cp);
+    SyncPipe<HardEvent::MTE3_S>();
   }
   template <typename T>
   __aicore__ inline void FillValues(LocalTensor<T> buffer) {
@@ -238,62 +297,17 @@ class KernelLookup {
           mask, nwords / 64, 1, 8);
     }
   }
-  __aicore__ inline int32_t FirstBatchMatch(uint32_t slot, uint32_t take) {
-    auto mask = batch_mask_buf_.Get<uint64_t>();
-    uint64_t bits = mask.GetValue(slot);
-    if (take < 64) bits &= (uint64_t(1) << take) - 1;
-    if (bits) return static_cast<int32_t>(GetSFFValue<1>(bits));
-    if (take > 64) {
-      bits = mask.GetValue(kBatch + slot);
-      if (take < 128) bits &= (uint64_t(1) << (take - 64)) - 1;
-      if (bits) return 64 + static_cast<int32_t>(GetSFFValue<1>(bits));
-    }
-    return -1;
-  }
-  template <uint32_t Width>
-  __aicore__ inline void CompareRow(uint32_t slot, IdT col) {
-    constexpr uint32_t words = sizeof(IdT) / 4;
-    auto input = row_buf_.Get<int32_t>();
-    CompareScalar(mask_lo_buf_.Get<uint8_t>()[slot * 32],
-                  input[slot * kRow * words], static_cast<int32_t>(col),
-                  CMPMODE::EQ, Width * words);
-    if constexpr (sizeof(IdT) == 8) {
-      CompareScalar(mask_hi_buf_.Get<uint8_t>()[slot * 32],
-                    input[slot * kRow * words],
-                    static_cast<int32_t>(static_cast<uint64_t>(col) >> 32),
-                    CMPMODE::EQ, Width * words);
-    }
-  }
-  __aicore__ inline void MakeMask(uint32_t slot, IdT col, uint32_t take) {
-    if (take <= 64) CompareRow<64>(slot, col);
-    else CompareRow<128>(slot, col);
-  }
-  __aicore__ inline int32_t FirstMatch(uint32_t slot, uint32_t take) {
-    constexpr uint32_t words = sizeof(IdT) / 4;
-    constexpr uint32_t span = 64 / words;
-    auto low = mask_lo_buf_.Get<uint64_t>();
-    auto high = mask_hi_buf_.Get<uint64_t>();
-    for (uint32_t group = 0; group * span < take; ++group) {
-      uint64_t bits = low.GetValue(slot * 4 + group);
-      if constexpr (sizeof(IdT) == 8) {
-        bits &= (high.GetValue(slot * 4 + group) >> 1) & 0x5555555555555555ULL;
-      }
-      const uint32_t valid = take - group * span < span ? take - group * span : span;
-      if (valid * words < 64) bits &= (uint64_t(1) << (valid * words)) - 1;
-      if (bits) return group * span + static_cast<uint32_t>(GetSFFValue<1>(bits)) / words;
-    }
-    return -1;
-  }
   GlobalTensor<IdT> ptr_gm_, idx_gm_, data_gm_, rows_gm_, cols_gm_;
   GlobalTensor<OutT> weights_gm_, out_gm_;
   GlobalTensor<uint64_t> status_gm_;
   TBuf<TPosition::VECCALC> status_buf_;
   TBuf<TPosition::VECCALC> ptr_buf_, rows_buf_, cols_buf_, out_buf_, row_buf_;
   TBuf<TPosition::VECCALC> start_buf_, end_buf_;
-  TBuf<TPosition::VECCALC> mask_lo_buf_, mask_hi_buf_;
-  TBuf<TPosition::VECCALC> col_seed_buf_, batch_mask_buf_;
+  csr_kernel::HeadMatches<IdT, kBatch> heads_;
+  csr_kernel::TailMatches<IdT> tail_;
   TBuf<TPosition::VECCALC> eid_buf_, value_buf_, field_offsets_buf_;
   uint64_t num_cols_, count_, begin_, end_;
+  uint32_t status_stride_;
   uint32_t num_rows_, row_stride_, col_stride_, has_data_, sorted_;
   bool cache_ptr_;
   OutT filler_;
@@ -308,12 +322,12 @@ extern "C" __global__ __aicore__ void NAME(                                  \
     GM_ADDR weights, GM_ADDR out, GM_ADDR status,                            \
     uint32_t num_rows, uint64_t num_cols,                                    \
     uint64_t count, uint32_t row_stride, uint32_t col_stride,                  \
-    uint32_t has_data, uint32_t sorted, uint64_t filler) {                     \
+    uint32_t has_data, uint32_t sorted, uint32_t status_stride, uint64_t filler) {                     \
   TPipe pipe;                                                                \
   KernelLookup<ID, OUT, WEIGHTED> op;                                         \
   op.Init(ptr, idx, data, rows, cols, weights, out, status,                    \
           num_rows, num_cols, count,                                        \
-          row_stride, col_stride, has_data, sorted, filler, &pipe);            \
+          row_stride, col_stride, has_data, sorted, status_stride, filler, &pipe);            \
   op.Process();                                                              \
 }
 GET_DATA_ENTRY(csr_get_data_int32, int32_t, int32_t, false)

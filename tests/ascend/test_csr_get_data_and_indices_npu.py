@@ -203,6 +203,11 @@ class TestCSRGetDataAndIndicesNPU(unittest.TestCase):
             for rows,cols in (([-1],[0]),([3],[0]),([0],[-1]),([0],[7]),([],[7]),([3],[]),([0,1],[1,2,3])):
                 for g in (cpu,npu):
                     with self.assertRaises(dgl.DGLError):g.edge_ids(rows,cols,return_uv=True)
+            ids = torch.tensor([0], dtype=dtype, device='npu:0')
+            other_dtype = torch.int64 if dtype == torch.int32 else torch.int32
+            for invalid in (ids.to(other_dtype), ids.cpu(), ids.reshape(1, 1)):
+                with self.assertRaises(dgl.DGLError):
+                    npu.edge_ids(ids, invalid, return_uv=True)
         # The public NPU path must retain exact high int64 column bounds too.
         dtype=torch.int64
         p=torch.tensor([0,2],dtype=dtype)

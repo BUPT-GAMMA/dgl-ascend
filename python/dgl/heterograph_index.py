@@ -569,9 +569,14 @@ class HeteroGraphIndex(ObjectBase):
         Tensor
             The edge ids.
         """
-        # CSRGetDataAndIndices only: borrow tensor queries and return the three
-        # framework-owned outputs directly. Unsupported formats/strides retain
-        # the original DGL path and its format restrictions.
+        result = self._try_csr_edge_ids_all(etype, u, v)
+        if result is not None:
+            return result
+        return self._edge_ids_all_packed(etype, u, v)
+
+    def _try_csr_edge_ids_all(self, etype, u, v):
+        # The native guard verifies the device, ID type, rank, layout and CSR
+        # format. The kernel validates bounds before reading any CSR row.
         if F.backend_name == "pytorch" and "torch_npu" in sys.modules:
             torch = sys.modules.get("torch")
             if torch is not None and u.device.type == "npu" and v.device.type == "npu":
@@ -586,6 +591,9 @@ class HeteroGraphIndex(ObjectBase):
                         raise DGLError(str(exc)) from exc
                     if result:
                         return tuple(result)
+        return None
+
+    def _edge_ids_all_packed(self, etype, u, v):
         edge_array = _CAPI_DGLHeteroEdgeIdsAll(
             self, int(etype), F.to_dgl_nd(u), F.to_dgl_nd(v)
         )
@@ -908,6 +916,20 @@ class HeteroGraphIndex(ObjectBase):
             if converted is not None:
                 tensors, nrows, ncols = converted
                 return nrows, ncols, tensors[0], tensors[1]
+
+        if fmt == "csr" and F.backend_name == "pytorch" and "torch_npu" in sys.modules:
+            torch = sys.modules["torch"]
+            try:
+                convert = torch.ops.dgl_ascend._try_csr_transpose_graph
+            except AttributeError:
+                convert = None
+            if convert is not None:
+                try:
+                    tensors, nrows, ncols = convert(self.handle.value, int(etype), transpose)
+                except RuntimeError as exc:
+                    raise DGLError(str(exc)) from exc
+                if tensors:
+                    return nrows, ncols, *tensors
 
         rst = _CAPI_DGLHeteroGetAdj(self, int(etype), transpose, fmt)
         srctype, dsttype = self.metagraph.find_edge(etype)

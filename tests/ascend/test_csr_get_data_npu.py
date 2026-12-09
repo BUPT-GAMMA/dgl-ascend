@@ -326,6 +326,37 @@ class TestCSRGetDataNPU(unittest.TestCase):
                     torch.npu.empty_cache()
                     exact_check(result,cpu())
 
+    def test_repeated_row_tiles(self):
+        # A complete tile can share a row even when it was supplied as a vector.
+        # The middle query of the second tile belongs to a different row.
+        for dtype in ID_DTYPES:
+            p = torch.tensor([0, 5, 7], dtype=dtype)
+            j = torch.tensor([2, 5, 2, 4, 7, 2, 5], dtype=dtype)
+            a = torch.tensor([6, 3, 4, 2, 1, 0, 5], dtype=dtype)
+            r = torch.zeros(32769, dtype=dtype)
+            r[633] = 1
+            c = torch.arange(r.numel()).remainder(9).to(dtype)
+            w = torch.arange(7, dtype=torch.float64) + .25
+            for weighted in (False, True):
+                case = Case("repeated_rows", 2, 9, 7, r.numel(), weighted)
+                values = (p, j, a, r, c, w)
+                cpu, _ = make_runner(case, values, "cpu")
+                npu, owners = make_runner(case, values, "npu:0")
+                exact_check(npu(), cpu())
+                stream = torch.npu.Stream()
+                with torch.npu.stream(stream):
+                    owners[4].copy_(a.flip(0).to("npu:0"))
+                    owners[-1].add_(1.5)
+                changed = (p, j, a.flip(0), r, c, w + 1.5)
+                cpu, _ = make_runner(case, changed, "cpu")
+                exact_check(npu(), cpu())
+                if not weighted:
+                    owners[-2][2049] = -1
+                    with self.assertRaisesRegex(dgl.DGLError, "Invalid col index: -1"):
+                        npu()
+                    owners[-2][2049] = c[2049].item()
+                    exact_check(npu(), cpu())
+
     def test_noncurrent_producer(self):
         case=Case("stream",127,257,2049,1027,True)
         values=make_inputs(case,torch.int64,"random",torch.float64)

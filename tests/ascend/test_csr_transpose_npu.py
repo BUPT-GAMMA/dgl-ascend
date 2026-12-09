@@ -323,6 +323,32 @@ class TestCSRTransposeNPU(unittest.TestCase):
                     assert_result(case, dtype, actual, expected)
 
     @unittest.skipUnless(NPU_AVAILABLE, "Ascend NPU is required")
+    def test_cached_export_and_consumer_stream(self):
+        device = torch.device("npu:0")
+        case = Case("cached_export", 37, 91, 8193, True)
+        for dtype in DTYPES:
+            csr = make_csr(case, dtype)
+            cpu = make_graph(case, csr, dtype, torch.device("cpu"))
+            expected = transpose(cpu)
+            graph = make_graph(case, csr, dtype, device)
+            first = transpose(graph)
+            again = transpose(graph)
+            self.assertIn("csc", graph.formats()["created"])
+            assert_result(case, dtype, first, expected)
+            self.assertEqual([x.data_ptr() for x in first],
+                             [x.data_ptr() for x in again])
+            consumer = torch.npu.Stream()
+            with torch.npu.stream(consumer):
+                for array in again:
+                    array.record_stream(consumer)
+                copies = tuple(array.clone() for array in again)
+            del array, first, again, graph
+            gc.collect()
+            torch.npu.empty_cache()
+            consumer.synchronize()
+            assert_result(case, dtype, copies, expected)
+
+    @unittest.skipUnless(NPU_AVAILABLE, "Ascend NPU is required")
     def test_randomized(self):
         # Independent random degrees/columns also exercise duplicate edges and
         # non-divisible partitions, beyond the six measured input shapes.

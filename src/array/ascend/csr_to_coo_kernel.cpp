@@ -1,386 +1,215 @@
-#include "kernel_operator.h"
+#include "csr_kernel_utils.h"
 
 using namespace AscendC;
+using namespace csr_kernel;
 
-// Sparse graphs use row tiles to avoid per-core binary searches. Few-row and
-// high-average-degree graphs use weighted row/edge partitions so a single
-// high-degree row can span vector cores. All output ranges are disjoint.
-// Row pointers are read in UB batches; GM upper_bounds also skip long empty
-// stretches. All output stores use MTE3, including the unaligned final tail.
-template <typename IdxT>
-class KernelCsrToCOO {
- public:
-  __aicore__ inline void Init(GM_ADDR indptr, GM_ADDR ret_row,
-                             uint32_t num_rows, uint64_t nnz, TPipe* pipe) {
-    indptr_p_ = reinterpret_cast<const __gm__ IdxT*>(indptr);
-    indptr_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdxT*>(indptr));
-    ret_row_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdxT*>(ret_row));
-    num_rows_ = num_rows;
-    nnz_ = nnz;
-    pipe->InitBuffer(row_buf_, kFlushElems * sizeof(IdxT));
-    pipe->InitBuffer(ptr_buf_, (kPtrRows + kAlignElems) * sizeof(IdxT));
-  }
-
-  __aicore__ inline void Process() {
-    uint64_t out_off, end;
-    uint32_t row;
-    if (num_rows_ >= GetBlockNum() &&
-        nnz_ <= static_cast<uint64_t>(num_rows_) * 128) {
-      const uint32_t rows_per_core =
-          (static_cast<uint64_t>(num_rows_) + GetBlockNum() - 1) / GetBlockNum();
-      row = GetBlockIdx() * rows_per_core;
-      if (row >= num_rows_) return;
-      const uint32_t end_row =
-          num_rows_ - row < rows_per_core ? num_rows_ : row + rows_per_core;
-      out_off = static_cast<uint64_t>(indptr_p_[row]);
-      end = static_cast<uint64_t>(indptr_p_[end_row]);
+namespace {
+// A2 duplicates int32 lanes. For an int64 row ID, the high word stays zero
+// and the vector mask selects its low word.
+template <typename T>
+__aicore__ inline void FillRow(LocalTensor<T> rows, uint32_t start,
+                               uint32_t count, uint32_t row) {
+  constexpr uint32_t words = sizeof(T) / 4;
+  constexpr uint32_t lanes = 64 / words;
+  const uint64_t full = words == 1 ? ~uint64_t(0) : 0x5555555555555555ULL;
+  auto out = rows.template ReinterpretCast<int32_t>();
+  while (count) {
+    const uint32_t lane = start % lanes;
+    uint32_t repeats = 1, take = count < lanes - lane ? count : lanes - lane;
+    uint64_t mask[1] = {full};
+    if (!lane && count >= lanes) {
+      repeats = count / lanes;
+      take = repeats * lanes;
     } else {
-      const uint64_t work = nnz_ + static_cast<uint64_t>(num_rows_) * kRowWeight;
-      const uint64_t chunk = (work + GetBlockNum() - 1) / GetBlockNum();
-      out_off = EdgeBoundary(GetBlockIdx() * chunk);
-      end = EdgeBoundary((GetBlockIdx() + 1) * chunk);
-      // upper_bound(indptr, out_off) - 1 also skips leading empty rows.
-      uint32_t lo = 0;
-      uint32_t hi = num_rows_;
-      while (lo < hi) {
-        const uint32_t mid = lo + (hi - lo) / 2;
-        if (static_cast<uint64_t>(indptr_p_[mid + 1]) <= out_off)
-          lo = mid + 1;
-        else
-          hi = mid;
-      }
-      row = lo;
+      mask[0] &= (~uint64_t(0) >> (64 - take * words)) << (lane * words);
     }
-    if (out_off >= end) return;
-    uint32_t ptr_base = row;
-    uint32_t ptr_count = LoadPointers(ptr_base);
-    auto ptrs = ptr_buf_.Get<IdxT>();
-    auto staging = row_buf_.Get<IdxT>();
-    // On A2, fill int64 by writing its low int32 words with a vector mask.
-    // Row IDs are uint32; the high words stay zero for every buffer reuse.
-    if constexpr (sizeof(IdxT) == 8) {
-      Duplicate<int32_t>(staging.template ReinterpretCast<int32_t>(), 0,
-                         kFlushElems * 2);
-    }
-
-    uint64_t pos = out_off;
-    uint32_t staged = 0;
-    while (pos < end) {
-      if (row + 1 - ptr_base >= ptr_count) {
-        ptr_base = row;
-        ptr_count = LoadPointers(ptr_base);
-      }
-      const uint64_t row_end =
-          static_cast<uint64_t>(ptrs.GetValue(row + 1 - ptr_base));
-      if (row_end <= pos) {
-        // Skip empty rows in the resident pointer tile. If the whole tail is
-        // empty, upper_bound in GM jumps directly to the next occupied row;
-        // do not scan arbitrarily long zero-degree stretches one row at a time.
-        uint32_t lo = row + 1 - ptr_base;
-        uint32_t hi = ptr_count - 1;
-        if (static_cast<uint64_t>(ptrs.GetValue(hi)) > pos) {
-          while (lo < hi) {
-            const uint32_t mid = lo + (hi - lo) / 2;
-            if (static_cast<uint64_t>(ptrs.GetValue(mid)) <= pos)
-              lo = mid + 1;
-            else
-              hi = mid;
-          }
-          row = ptr_base + lo - 1;
-        } else {
-          lo = ptr_base + ptr_count - 1;
-          hi = num_rows_;
-          while (lo < hi) {
-            const uint32_t mid = lo + (hi - lo) / 2;
-            if (static_cast<uint64_t>(indptr_p_[mid + 1]) <= pos)
-              lo = mid + 1;
-            else
-              hi = mid;
-          }
-          row = lo;
-          ptr_base = row;
-          ptr_count = LoadPointers(ptr_base);
-        }
-        continue;
-      }
-      const uint64_t stop = row_end < end ? row_end : end;
-      while (pos < stop) {
-        const uint32_t space = kFlushElems - staged;
-        const uint32_t take = stop - pos < space ? stop - pos : space;
-        Fill(staging, staged, take, row);
-        pos += take;
-        staged += take;
-        if (staged == kFlushElems) {
-          Flush(staging, out_off, staged);
-          out_off += staged;
-          staged = 0;
-        }
-      }
-      ++row;
-    }
-    if (staged) Flush(staging, out_off, staged);
+    Duplicate(out[(start - lane) * words], static_cast<int32_t>(row), mask, repeats, 1, 8);
+    start += take;
+    count -= take;
   }
-
- private:
-  __aicore__ inline uint64_t EdgeBoundary(uint64_t work) {
-    if (work == 0) return 0;
-    uint32_t lo = 0, hi = num_rows_;
-    while (lo < hi) {
-      const uint32_t mid = lo + (hi - lo) / 2;
-      const uint64_t next = static_cast<uint64_t>(indptr_p_[mid + 1]) +
-                            (static_cast<uint64_t>(mid) + 1) * kRowWeight;
-      if (next <= work) lo = mid + 1;
-      else hi = mid;
-    }
-    if (lo == num_rows_) return nnz_;
-    const uint64_t first = static_cast<uint64_t>(indptr_p_[lo]);
-    const uint64_t edge_work = first +
-                              (static_cast<uint64_t>(lo) + 1) * kRowWeight;
-    const uint64_t edge = first + (work > edge_work ? work - edge_work : 0);
-    const uint64_t aligned = (edge + kAlignElems - 1) / kAlignElems * kAlignElems;
-    return aligned < nnz_ ? aligned : nnz_;
-  }
-
-  __aicore__ inline uint32_t LoadPointers(uint32_t base) {
-    const uint32_t count = num_rows_ - base < kPtrRows
-                               ? num_rows_ - base + 1 : kPtrRows + 1;
-    DataCopyExtParams cp{1, static_cast<uint32_t>(count * sizeof(IdxT)),
-                         0, 0, 0};
-    DataCopyPadExtParams<IdxT> pad{false, 0, 0, 0};
-    auto ptrs = ptr_buf_.Get<IdxT>();
-    // Finish scalar reads before reusing the indptr buffer for the next DMA.
-    SetFlag<HardEvent::S_MTE2>(0);
-    WaitFlag<HardEvent::S_MTE2>(0);
-    DataCopyPad(ptrs, indptr_gm_[base], cp, pad);
-    SetFlag<HardEvent::MTE2_S>(0);
-    WaitFlag<HardEvent::MTE2_S>(0);
-    return count;
-  }
-
-  __aicore__ inline void Fill(const LocalTensor<IdxT>& staging,
-                             uint32_t offset, uint32_t count, uint32_t row) {
-    constexpr uint32_t kWords = sizeof(IdxT) / sizeof(int32_t);
-    constexpr uint32_t kLanes = 64 / kWords;
-    auto words = staging.template ReinterpretCast<int32_t>();
-    while (count) {
-      const uint32_t lane = offset % kLanes;
-      const uint32_t take = count < kLanes - lane ? count : kLanes - lane;
-      const uint32_t width = take * kWords;
-      uint64_t bits = width == 64 ? ~uint64_t(0)
-                                 : (uint64_t(1) << width) - 1;
-      bits <<= lane * kWords;
-      if constexpr (sizeof(IdxT) == 8) bits &= 0x5555555555555555ULL;
-      uint64_t mask[1] = {bits};
-      Duplicate<int32_t>(words[(offset - lane) * kWords],
-                         static_cast<int32_t>(row), mask, 1, 1, 8);
-      offset += take;
-      count -= take;
-    }
-  }
-
-  __aicore__ inline void Flush(const LocalTensor<IdxT>& staging,
-                              uint64_t out_index, uint32_t count) {
-    SetFlag<HardEvent::V_MTE3>(0);
-    WaitFlag<HardEvent::V_MTE3>(0);
-    DataCopyExtParams cp{1, static_cast<uint32_t>(count * sizeof(IdxT)),
-                         0, 0, 0};
-    DataCopyPad(ret_row_gm_[out_index], staging, cp);
-    SetFlag<HardEvent::MTE3_V>(0);
-    WaitFlag<HardEvent::MTE3_V>(0);
-  }
-
-  static constexpr uint32_t kFlushElems = 2048;
-  static constexpr uint32_t kPtrRows = 256;
-  static constexpr uint32_t kRowWeight = 16;
-  static constexpr uint32_t kAlignElems = 32 / sizeof(IdxT);
-  const __gm__ IdxT* indptr_p_;
-  GlobalTensor<IdxT> indptr_gm_, ret_row_gm_;
-  uint32_t num_rows_;
-  uint64_t nnz_;
-  TBuf<TPosition::VECCALC> row_buf_, ptr_buf_;
-};
-
-extern "C" __global__ __aicore__ void csr_to_coo_int32(
-    GM_ADDR indptr, GM_ADDR ret_row, uint32_t num_rows, uint64_t nnz) {
-  TPipe pipe;
-  KernelCsrToCOO<int32_t> op;
-  op.Init(indptr, ret_row, num_rows, nnz, &pipe);
-  op.Process();
 }
 
-extern "C" __global__ __aicore__ void csr_to_coo_int64(
-    GM_ADDR indptr, GM_ADDR ret_row, uint32_t num_rows, uint64_t nnz) {
-  TPipe pipe;
-  KernelCsrToCOO<int64_t> op;
-  op.Init(indptr, ret_row, num_rows, nnz, &pipe);
-  op.Process();
-}
-
-// Apply the CSR edge-ID permutation entirely on AIV cores:
-//   out_row[order[e]] = row[e], out_col[order[e]] = col[e].
-// Consecutive ascending/descending IDs are coalesced into DMA runs. Other
-// permutations use exact-size DMA stores, without scalar GM writes. All run
-// detection, reversal and scatter work happens on the NPU, including fallback
-// singleton runs. CSR data is required to be a valid permutation, as on CUDA.
-template <typename IdxT>
-class KernelCsrToCOOOrder {
- public:
-  __aicore__ inline void Init(GM_ADDR row, GM_ADDR col, GM_ADDR order,
-                             GM_ADDR out_row, GM_ADDR out_col,
-                             uint64_t nnz, TPipe* pipe) {
-    row_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdxT*>(row));
-    col_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdxT*>(col));
-    order_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdxT*>(order));
-    out_row_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdxT*>(out_row));
-    out_col_gm_.SetGlobalBuffer(reinterpret_cast<__gm__ IdxT*>(out_col));
-    nnz_ = nnz;
-    pipe->InitBuffer(row_buf_, kTile * sizeof(IdxT));
-    pipe->InitBuffer(col_buf_, kTile * sizeof(IdxT));
-    pipe->InitBuffer(order_buf_, kTile * sizeof(IdxT));
-    pipe->InitBuffer(out_row_buf_, kTile * sizeof(IdxT));
-    pipe->InitBuffer(out_col_buf_, kTile * sizeof(IdxT));
-    pipe->InitBuffer(store_meta_buf_, kPendingStores * 2 * sizeof(IdxT));
-  }
-
-  __aicore__ inline void Process() {
-    constexpr uint32_t kAlign = 32 / sizeof(IdxT);
-    static_assert(kPendingStores * 32 <= kTile * sizeof(IdxT),
-                  "Pending DMA slots must fit in each output buffer");
-    const uint64_t chunk =
-        ((nnz_ + GetBlockNum() - 1) / GetBlockNum() + kAlign - 1) /
-        kAlign * kAlign;
-    const uint64_t begin = GetBlockIdx() * chunk;
-    const uint64_t end = begin + chunk < nnz_ ? begin + chunk : nnz_;
-    auto rows = row_buf_.Get<IdxT>();
-    auto cols = col_buf_.Get<IdxT>();
-    auto ids = order_buf_.Get<IdxT>();
-    auto out_rows = out_row_buf_.Get<IdxT>();
-    auto out_cols = out_col_buf_.Get<IdxT>();
-    for (uint64_t base = begin; base < end; base += kTile) {
-      const uint32_t count = end - base < kTile ? end - base : kTile;
-      DataCopyExtParams cp{1, static_cast<uint32_t>(count * sizeof(IdxT)),
-                           0, 0, 0};
-      DataCopyPadExtParams<IdxT> pad{false, 0, 0, 0};
-      SetFlag<HardEvent::S_MTE2>(0);
-      WaitFlag<HardEvent::S_MTE2>(0);
-      DataCopyPad(rows, row_gm_[base], cp, pad);
-      DataCopyPad(cols, col_gm_[base], cp, pad);
-      DataCopyPad(ids, order_gm_[base], cp, pad);
-      SetFlag<HardEvent::MTE2_S>(0);
-      WaitFlag<HardEvent::MTE2_S>(0);
-
-      uint32_t cursor = 0;
-      while (cursor < count) {
-        const IdxT first = ids.GetValue(cursor);
-        int32_t direction = 0;
-        uint32_t run = 1;
-        if (cursor + 1 < count) {
-          const IdxT next = ids.GetValue(cursor + 1);
-          if (next == first + 1) direction = 1;
-          else if (next == first - 1) direction = -1;
-          if (direction != 0) {
-            run = 2;
-            while (cursor + run < count &&
-                   ids.GetValue(cursor + run) ==
-                       first + static_cast<IdxT>(direction) * run) {
-              ++run;
-            }
-          }
-        }
-        if (direction == 1 && cursor % kAlign == 0) {
-          Store(static_cast<uint64_t>(first), rows[cursor], cols[cursor], run);
-        } else if (run <= kAlign) {
-          // Give each pending short run its own aligned UB slot. The slots
-          // remain immutable until all DMA reads complete, allowing one pair
-          // of S/MTE3 barriers per batch rather than per random edge.
-          const uint32_t slot = pending_ * kAlign;
-          for (uint32_t i = 0; i < run; ++i) {
-            const uint32_t src = direction == -1
-                                     ? cursor + run - 1 - i : cursor + i;
-            out_rows.SetValue(slot + i, rows.GetValue(src));
-            out_cols.SetValue(slot + i, cols.GetValue(src));
-          }
-          auto metadata = store_meta_buf_.Get<IdxT>();
-          const IdxT target = direction == -1 ? first - (run - 1) : first;
-          metadata.SetValue(pending_ * 2, target);
-          metadata.SetValue(pending_ * 2 + 1, static_cast<IdxT>(run));
-          if (++pending_ == kPendingStores) FlushPending();
-        } else {
-          FlushPending();
-          for (uint32_t i = 0; i < run; ++i) {
-            const uint32_t src = direction == -1
-                                     ? cursor + run - 1 - i : cursor + i;
-            out_rows.SetValue(i, rows.GetValue(src));
-            out_cols.SetValue(i, cols.GetValue(src));
-          }
-          const IdxT target = direction == -1 ? first - (run - 1) : first;
-          Store(static_cast<uint64_t>(target), out_rows, out_cols, run);
-        }
-        cursor += run;
+template <typename T>
+__aicore__ inline void Permute(LocalTensor<T> rows, LocalTensor<T> cols,
+    LocalTensor<T> ids, GlobalTensor<T> out_row, GlobalTensor<T> out_col,
+    LocalTensor<T> staged_row, LocalTensor<T> staged_col, LocalTensor<uint32_t> offsets,
+    uint32_t n) {
+  constexpr uint32_t words = sizeof(T) / 4, align = 32 / sizeof(T);
+  const T first = ids.GetValue(0), last = ids.GetValue(n - 1);
+  const bool reverse = first > last;
+  const T low = reverse ? last : first;
+  bool contiguous = static_cast<uint64_t>(reverse ? first - last : last - first) == n - 1;
+  // Check the whole permutation before coalescing stores. Endpoint checks
+  // alone would silently misorder a tile with two interior IDs exchanged.
+  if (contiguous && sizeof(T) == 4 && n >= 32) {
+    auto seq = offsets.template ReinterpretCast<int32_t>();
+    auto equal = staged_row.template ReinterpretCast<uint8_t>();
+    const uint32_t padded = (n + 63) / 64 * 64;
+    const auto start = static_cast<int32_t>(first);
+    CreateVecIndex(seq, reverse ? -start : start, padded);
+    if (reverse) {
+      PipeBarrier<PIPE_V>();
+      Muls(seq, seq, int32_t(-1), padded);
+    }
+    PipeBarrier<PIPE_V>();
+    Compare(equal, ids.template ReinterpretCast<int32_t>(), seq, CMPMODE::EQ, padded);
+    SyncPipe<HardEvent::V_S>();
+    auto mask = equal.template ReinterpretCast<uint64_t>();
+    for (uint32_t i = 0; i < n; i += 64) {
+      const uint32_t valid = n - i < 64 ? n - i : 64;
+      if ((~mask.GetValue(i / 64)) & (~uint64_t(0) >> (64 - valid))) contiguous = false;
+    }
+  } else if (contiguous) {
+    for (uint32_t i = 1; i + 1 < n; ++i) {
+      if (ids.GetValue(i) != (reverse ? first - i : first + i)) {
+        contiguous = false;
+        break;
       }
-      FlushPending();
     }
   }
-
- private:
-  __aicore__ inline void FlushPending() {
-    if (pending_ == 0) return;
-    constexpr uint32_t kAlign = 32 / sizeof(IdxT);
-    auto rows = out_row_buf_.Get<IdxT>();
-    auto cols = out_col_buf_.Get<IdxT>();
-    auto metadata = store_meta_buf_.Get<IdxT>();
-    SetFlag<HardEvent::S_MTE3>(0);
-    WaitFlag<HardEvent::S_MTE3>(0);
-    for (uint32_t i = 0; i < pending_; ++i) {
-      const uint64_t offset = static_cast<uint64_t>(metadata.GetValue(i * 2));
-      const uint32_t count = static_cast<uint32_t>(metadata.GetValue(i * 2 + 1));
-      DataCopyExtParams cp{1, static_cast<uint32_t>(count * sizeof(IdxT)),
-                           0, 0, 0};
-      DataCopyPad(out_row_gm_[offset], rows[i * kAlign], cp);
-      DataCopyPad(out_col_gm_[offset], cols[i * kAlign], cp);
+  if (contiguous && !reverse) {
+    Store(out_row, first, rows, n);
+    Store(out_col, first, cols, n);
+    return;
+  }
+  if (contiguous) {
+    auto seq = offsets.template ReinterpretCast<int32_t>();
+    CreateVecIndex(seq, -static_cast<int32_t>((n - 1) * words), n * words);
+    PipeBarrier<PIPE_V>();
+    Muls(seq, seq, int32_t(-4), n * words);
+    if constexpr (words == 2) {
+      // Reverse ID order while retaining the low/high order within an ID.
+      PipeBarrier<PIPE_V>();
+      uint64_t odd[1] = {0xaaaaaaaaaaaaaaaaULL};
+      Adds(seq, seq, int32_t(8), odd, (n * 2 + 63) / 64, UnaryRepeatParams{});
     }
-    SetFlag<HardEvent::MTE3_S>(0);
-    WaitFlag<HardEvent::MTE3_S>(0);
-    pending_ = 0;
+    PipeBarrier<PIPE_V>();
+    Gather(staged_row.template ReinterpretCast<int32_t>(),
+           rows.template ReinterpretCast<int32_t>(), offsets, 0, n * words);
+    Gather(staged_col.template ReinterpretCast<int32_t>(),
+           cols.template ReinterpretCast<int32_t>(), offsets, 0, n * words);
+    SyncPipe<HardEvent::V_MTE3>();
+    Store(out_row, low, staged_row, n);
+    Store(out_col, low, staged_col, n);
+    return;
   }
-
-  __aicore__ inline void Store(uint64_t offset,
-                              const LocalTensor<IdxT>& rows,
-                              const LocalTensor<IdxT>& cols, uint32_t count) {
-    SetFlag<HardEvent::S_MTE3>(0);
-    WaitFlag<HardEvent::S_MTE3>(0);
-    DataCopyExtParams cp{1, static_cast<uint32_t>(count * sizeof(IdxT)),
-                         0, 0, 0};
-    DataCopyPad(out_row_gm_[offset], rows, cp);
-    DataCopyPad(out_col_gm_[offset], cols, cp);
-    SetFlag<HardEvent::MTE3_S>(0);
-    WaitFlag<HardEvent::MTE3_S>(0);
+  // One aligned UB slot per edge permits exact-length writes to arbitrary
+  // destinations, including adjacent destinations owned by different cores.
+  if constexpr (sizeof(T) == 4) {
+    Brcb(staged_row, rows, (n + 7) / 8, BrcbRepeatParams{1, 8});
+    Brcb(staged_col, cols, (n + 7) / 8, BrcbRepeatParams{1, 8});
+    SyncPipe<HardEvent::V_MTE3>();
+  } else {
+    // Each 32-byte store slot receives the low and high words of one ID.
+    auto seq = staged_row.template ReinterpretCast<int32_t>();
+    auto lanes = offsets.template ReinterpretCast<int32_t>();
+    const uint32_t groups = (n + 7) / 8;
+    CreateVecIndex(seq, int32_t(0), groups * 8);
+    PipeBarrier<PIPE_V>();
+    Muls(seq, seq, int32_t(8), groups * 8);
+    PipeBarrier<PIPE_V>();
+    Brcb(lanes, seq, groups, BrcbRepeatParams{1, 8});
+    PipeBarrier<PIPE_V>();
+    uint64_t odd[1] = {0xaaaaaaaaaaaaaaaaULL};
+    Adds(lanes, lanes, int32_t(4), odd, groups, UnaryRepeatParams{});
+    PipeBarrier<PIPE_V>();
+    Gather(staged_row.template ReinterpretCast<int32_t>(),
+           rows.template ReinterpretCast<int32_t>(), offsets, 0, n * 8);
+    Gather(staged_col.template ReinterpretCast<int32_t>(),
+           cols.template ReinterpretCast<int32_t>(), offsets, 0, n * 8);
+    SyncPipe<HardEvent::V_MTE3>();
   }
-
-  static constexpr uint32_t kTile = 2048;
-  static constexpr uint32_t kPendingStores = 64;
-  uint64_t nnz_;
-  uint32_t pending_ = 0;
-  GlobalTensor<IdxT> row_gm_, col_gm_, order_gm_, out_row_gm_, out_col_gm_;
-  TBuf<TPosition::VECCALC> row_buf_, col_buf_, order_buf_;
-  TBuf<TPosition::VECCALC> out_row_buf_, out_col_buf_;
-  TBuf<TPosition::VECCALC> store_meta_buf_;
-};
-
-extern "C" __global__ __aicore__ void csr_to_coo_order_int32(
-    GM_ADDR row, GM_ADDR col, GM_ADDR order, GM_ADDR out_row, GM_ADDR out_col,
-    uint64_t nnz) {
-  TPipe pipe;
-  KernelCsrToCOOOrder<int32_t> op;
-  op.Init(row, col, order, out_row, out_col, nnz, &pipe);
-  op.Process();
+  for (uint32_t i = 0; i < n; ++i) {
+    const T dst = ids.GetValue(i);
+    Store(out_row, dst, staged_row[i * align], 1);
+    Store(out_col, dst, staged_col[i * align], 1);
+  }
 }
 
-extern "C" __global__ __aicore__ void csr_to_coo_order_int64(
-    GM_ADDR row, GM_ADDR col, GM_ADDR order, GM_ADDR out_row, GM_ADDR out_col,
-    uint64_t nnz) {
+template <typename T, bool Ordered>
+__aicore__ inline void Convert(GM_ADDR ptr, GM_ADDR indices, GM_ADDR order,
+    GM_ADDR row_out, GM_ADDR col_out, uint32_t num_rows, uint64_t nnz) {
+  constexpr uint32_t kTile = Ordered ? 1024 : 2048;
   TPipe pipe;
-  KernelCsrToCOOOrder<int64_t> op;
-  op.Init(row, col, order, out_row, out_col, nnz, &pipe);
-  op.Process();
+  TBuf<TPosition::VECCALC> pointer_buf, row_buf, col_buf, id_buf, dst_r, dst_c, offset_buf;
+  auto rows = Buffer<T>(pipe, row_buf, kTile);
+  RowCursor<T> cursor(ptr, num_rows, Buffer<T>(pipe, pointer_buf, 264));
+  auto out_row = Global<T>(row_out);
+  LocalTensor<T> cols, ids, staged_row, staged_col;
+  LocalTensor<uint32_t> offsets;
+  if constexpr (Ordered) {
+    cols = Buffer<T>(pipe, col_buf, kTile);
+    ids = Buffer<T>(pipe, id_buf, kTile);
+    staged_row = Buffer<T>(pipe, dst_r, kTile * 32 / sizeof(T));
+    staged_col = Buffer<T>(pipe, dst_c, kTile * 32 / sizeof(T));
+    offsets = Buffer<uint32_t>(pipe, offset_buf, kTile * (sizeof(T) == 8 ? 8 : 1));
+  }
+  const uint64_t chunk = ((nnz + GetBlockNum() - 1) / GetBlockNum() + 7) / 8 * 8;
+  uint64_t begin = GetBlockIdx() * chunk;
+  uint64_t end = begin + chunk < nnz ? begin + chunk : nnz;
+  bool by_row = num_rows >= GetBlockNum() && nnz <= uint64_t(num_rows) * 128;
+  if constexpr (Ordered) {
+    // Coalesced output makes row traversal the main cost. For scattered writes
+    // balance edges instead. These samples affect scheduling only: Permute
+    // checks the entire tile before accepting a contiguous destination.
+    by_row = by_row && num_rows > 256 && nnz >= kTile;
+    if (by_row) {
+      const auto ids = Global<T>(order);
+      const uint64_t first = ids.GetValue(0), mid = ids.GetValue(nnz / 2);
+      const uint64_t last = ids.GetValue(nnz - 1);
+      by_row = (!first && mid == nnz / 2 && last == nnz - 1) ||
+               (!last && mid == nnz - 1 - nnz / 2 && first == nnz - 1);
+    }
+  }
+  if (by_row) {
+    const uint64_t step = (uint64_t(num_rows) + GetBlockNum() - 1) / GetBlockNum();
+    const uint64_t first = GetBlockIdx() * step;
+    if (first >= num_rows) return;
+    const auto pointers = Global<T>(ptr);
+    begin = pointers.GetValue(first);
+    end = pointers.GetValue(first + step < num_rows ? first + step : num_rows);
+    if (begin < end) cursor.Start(first);
+  } else if (begin < end && num_rows <= 256) {
+    cursor.Start(0);
+  }
+  if (begin >= end) return;
+  if constexpr (sizeof(T) == 8) {
+    const uint32_t used = end - begin < kTile ? end - begin : kTile;
+    Duplicate(rows.template ReinterpretCast<int32_t>(), int32_t(0), used * 2);
+    PipeBarrier<PIPE_V>();
+  }
+  for (uint64_t base = begin; base < end; base += kTile) {
+    const uint32_t n = end - base < kTile ? end - base : kTile;
+    if constexpr (Ordered) {
+      Load(cols, Global<T>(indices), base, n);
+      Load(ids, Global<T>(order), base, n);
+    }
+    for (uint32_t i = 0; i < n;) {
+      const uint64_t row = cursor.Seek(base + i);
+      const uint32_t stop = cursor.end - base < n ? cursor.end - base : n;
+      FillRow(rows, i, stop - i, row);
+      i = stop;
+    }
+    if constexpr (Ordered) {
+      PipeBarrier<PIPE_ALL>();
+      Permute(rows, cols, ids, out_row, Global<T>(col_out), staged_row, staged_col, offsets, n);
+      PipeBarrier<PIPE_ALL>();
+    } else {
+      SyncPipe<HardEvent::V_MTE3>();
+      Store(out_row, base, rows, n);
+      SyncPipe<HardEvent::MTE3_V>();
+    }
+  }
 }
+}  // namespace
+
+#define CSR_TO_COO_ENTRY(NAME, TYPE, ORDERED)                                   \
+extern "C" __global__ __aicore__ void NAME(GM_ADDR ptr, GM_ADDR idx, GM_ADDR ids, \
+    GM_ADDR rows, GM_ADDR cols, uint32_t num_rows, uint64_t nnz) {               \
+  Convert<TYPE, ORDERED>(ptr, idx, ids, rows, cols, num_rows, nnz);              \
+}
+CSR_TO_COO_ENTRY(csr_to_coo_int32, int32_t, false)
+CSR_TO_COO_ENTRY(csr_to_coo_int64, int64_t, false)
+CSR_TO_COO_ENTRY(csr_to_coo_order_int32, int32_t, true)
+CSR_TO_COO_ENTRY(csr_to_coo_order_int64, int64_t, true)
+#undef CSR_TO_COO_ENTRY
