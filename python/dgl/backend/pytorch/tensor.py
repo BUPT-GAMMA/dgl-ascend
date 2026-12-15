@@ -405,6 +405,9 @@ def clamp(data, min_val, max_val):
 
 
 def replace_inf_with_zero(x):
+    if x.device.type == "npu" and x.dtype == th.float64:
+        # Ascend masked_fill does not accept FP64 in update_all after min/max.
+        return th.where(th.isinf(x), 0.0, x)
     return th.masked_fill(x, th.isinf(x), 0)
 
 

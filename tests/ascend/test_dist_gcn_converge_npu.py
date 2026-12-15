@@ -29,9 +29,9 @@ class GCNLayer(nn.Module):
 
     def forward(self, g, h, norm):
         with g.local_scope():
-            g.ndata['h'] = (h * norm).half()
+            g.ndata['h'] = h * norm
             g.update_all(fn.copy_u('h', 'm'), fn.sum('m', 'h'))
-            h = g.ndata['h'].float() * norm
+            h = g.ndata['h'] * norm
             return self.linear(h)
 
 
@@ -85,7 +85,7 @@ def test_converge(rank, world_size, device):
     accs = []
     for epoch in range(50):
         x = emb(torch.arange(num_nodes, device=device), device=device)
-        logits = model(g, x, norm.half())
+        logits = model(g, x, norm)
         loss = loss_fcn(logits, labels)
         model_opt.zero_grad()
         loss.backward()
@@ -250,9 +250,9 @@ def test_e2e(rank, world_size, device):
 
         h = x
         with g.local_scope():
-            g.ndata['h'] = (h * norm).half()
+            g.ndata['h'] = h * norm
             g.update_all(fn.copy_u('h', 'm'), fn.sum('m', 'h'))
-            spmm1_out = g.ndata['h'].float() * norm
+            spmm1_out = g.ndata['h'] * norm
         spmm1_out.retain_grad()
 
         if rank == 0 and epoch == 0:
@@ -266,9 +266,9 @@ def test_e2e(rank, world_size, device):
 
         h = torch.relu(h1)
         with g.local_scope():
-            g.ndata['h'] = (h * norm).half()
+            g.ndata['h'] = h * norm
             g.update_all(fn.copy_u('h', 'm'), fn.sum('m', 'h'))
-            spmm2_out = g.ndata['h'].float() * norm
+            spmm2_out = g.ndata['h'] * norm
         spmm2_out.retain_grad()
         logits = model.layer2.linear(spmm2_out)
 

@@ -16,7 +16,6 @@ Usage:
 """
 
 import os
-os.environ['DGL_SPMM_SUM_AIV_ONLY'] = '1'
 os.environ['DGL_SPMM_USE_PYTORCH_STREAM'] = '1'
 import torch
 import torch.nn as nn
@@ -48,9 +47,9 @@ class GCNLayer(nn.Module):
 
     def forward(self, block, h):
         with block.local_scope():
-            block.srcdata['h'] = h.half()
+            block.srcdata['h'] = h
             block.update_all(fn.copy_u('h', 'm'), fn.sum('m', 'h'))
-            h = block.dstdata['h'].float()
+            h = block.dstdata['h']
             return self.linear(h)
 
 
@@ -140,8 +139,6 @@ def verify_ddp_sync(model, rank, world_size, device):
 
 
 def worker_fn(rank, world_size, device):
-    env_val = os.environ.get('DGL_SPMM_SUM_AIV_ONLY', 'NOT_SET')
-    print(f"  [Rank {rank}] DGL_SPMM_SUM_AIV_ONLY={env_val}", flush=True)
     # ── 1. Graph partitioning (METIS) ────────────────────────────────
     transform = dgl.AddSelfLoop()
     data = CoraGraphDataset(transform=transform)
@@ -228,7 +225,7 @@ def worker_fn(rank, world_size, device):
             h = emb(input_gids, device=device)
 
             # Component 5: Forward propagation
-            #   SpMM (half) + Linear + ReLU on NPU
+            #   SpMM (FP32) + Linear + ReLU on NPU
             logits = model(blocks, h)
             labels = all_labels[output_gids.cpu()].to(device)
             loss = loss_fcn(logits, labels)

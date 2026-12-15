@@ -227,7 +227,7 @@ void SpMMHetero(
   }
   const auto& bcast = CalcBcastOff(op, ufeat_etype0, efeat_etype0);
 
-  ATEN_XPU_SWITCH_CUDA(graph->Context().device_type, XPU, "SpMM", {
+  ATEN_XPU_SWITCH_CUDA_ASCEND(graph->Context().device_type, XPU, "SpMM", {
     ATEN_ID_TYPE_SWITCH(
         graph->DataType(), IdType, {
           ATEN_FLOAT_TYPE_SWITCH_16BITS(

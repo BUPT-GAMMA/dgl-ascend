@@ -31,9 +31,10 @@ torch::Tensor SpMMNoAutoGrad(
   }
 
   auto ret = torch::zeros(shape, dense_mat.options());
+  if (ret.numel() == 0 || sparse_mat->nnz() == 0) return ret;
   auto dgl_sparse_val = TorchTensorToDGLArray(sparse_val);
   auto dgl_dense_mat = TorchTensorToDGLArray(dense_mat);
-  auto dgl_ret = TorchTensorToDGLArray(ret);
+  auto dgl_ret = runtime::DLPackConvert::FromDLPack(at::toDLPack(ret));
   if (!transpose_sparse) {
     // The format for calculation will be chosen in the following order: CSR,
     // COO. CSR is created if the sparse matrix only has CSC format.
@@ -88,6 +89,7 @@ torch::Tensor SDDMMNoAutoGrad(
     mat2_tr = mat2_tr.transpose(1, 2);
   }
   auto ret = torch::zeros(shape, mat1.options());
+  if (ret.numel() == 0 || mat1.size(-1) == 0) return ret;
   const std::string op = "dot";
   auto dgl_mat1 = TorchTensorToDGLArray(mat1);
   auto dgl_mat2_tr = TorchTensorToDGLArray(mat2_tr);

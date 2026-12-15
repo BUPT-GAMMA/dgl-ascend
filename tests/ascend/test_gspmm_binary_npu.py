@@ -1,15 +1,11 @@
 """
-Test suite for PR #29: _npu_gspmm_binary (NPU-native SpMM binary op for mul/add)
-
-Covers the NPU-native fallback added to _gspmm() in _sparse_ops.py.
-When device is NPU and op in ("mul","add") and reduce_op=="sum",
-_gspmm dispatches to _npu_gspmm_binary instead of _CAPI_DGLKernelSpMM.
+Ascend SpMM add/mul messages and sum reduction through the DGL kernel API.
 
 Test strategy:
   1. Correctness: NPU output vs CPU reference for op="mul"/"add", 2D/1D features
   2. Gradient: backward pass through _gspmm on NPU vs CPU
   3. DGL integration: update_all(fn.u_mul_e, fn.sum) end-to-end
-  4. Edge cases: single edge, self-loops, large feature dim, non-intercepted ops
+  4. Edge cases: single edge, self-loops, large feature dim, copy_lhs
 """
 import pytest
 import numpy as np
@@ -78,7 +74,7 @@ def assert_close(a, b, atol=1e-5, rtol=1e-4):
 
 @pytest.mark.skipif(not has_npu, reason="NPU not available")
 class TestGspmmBinaryCorrectness:
-    """Test correctness of _npu_gspmm_binary vs CPU reference."""
+    """Compare Ascend binary messages against the CPU reference."""
 
     def test_mul_sum_2d_small(self, small_graph):
         """op=mul, reduce=sum, 2D features, small graph (5 nodes, 8 edges)."""
@@ -290,15 +286,14 @@ class TestGspmmBinaryIntegration:
 
 
 # ============================================================================
-# 4. Edge case and non-intercepted path tests
+# 4. Edge cases
 # ============================================================================
 
 @pytest.mark.skipif(not has_npu, reason="NPU not available")
 class TestGspmmBinaryEdgeCases:
-    """Test edge cases and verify non-intercepted paths still work."""
+    """Exercise different graph and feature shapes."""
 
-    def test_copy_lhs_sum_not_intercepted(self, small_graph):
-        """op=copy_lhs should use original SpMM kernel, not _npu_gspmm_binary."""
+    def test_copy_lhs_sum(self, small_graph):
         g = small_graph
         device = get_device()
         u = torch.randn(g.num_nodes(), 4)
