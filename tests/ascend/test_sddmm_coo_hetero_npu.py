@@ -174,7 +174,7 @@ def report_performance(profile_dir, output_dir, ops):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", type=int, default=4)
+    parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--ops", nargs="+", choices=OPS, default=OPS)

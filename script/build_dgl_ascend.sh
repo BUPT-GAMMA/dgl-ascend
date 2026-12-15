@@ -60,7 +60,7 @@ A2_SOC_LIST="ascend910b1 ascend910b2 ascend910b2c ascend910b3 ascend910b4 ascend
 A3_SOC_LIST="ascend910_9362 ascend910_9372 ascend910_9381 ascend910_9382 ascend910_9391 ascend910_9392"
 # A5 (Ascend 950PR, DAV_3510): only explicitly verified models; the model suffix
 # comes from aclrtGetSocName / npu-smi "NPU Name" (e.g. 9579 -> Ascend950PR_9579)
-A5_SOC_LIST="ascend950pr_9579"
+A5_SOC_LIST="ascend950pr_9579 ascend950dt_9582"
 ALL_SOC_LIST="${A2_SOC_LIST} ${A3_SOC_LIST} ${A5_SOC_LIST}"
 
 is_valid_soc() {
