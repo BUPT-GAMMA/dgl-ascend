@@ -5,7 +5,7 @@ using namespace csr_kernel;
 namespace {
 constexpr uint32_t kTile = 1024;
 constexpr uint32_t kBatch = 64;
-
+// 计算每个核负责的边数
 __aicore__ inline uint64_t EdgeChunk(uint64_t nnz) {
   // Identical partitioning for count and scatter; 32-byte alignment for int64.
   return ((nnz + GetBlockNum() - 1) / GetBlockNum() + 7) / 8 * 8;
@@ -32,10 +32,15 @@ __aicore__ inline void Count(GM_ADDR indices, GM_ADDR counts, uint64_t nnz,
     SyncPipe<HardEvent::S_MTE2>();
     Load(input, idx, base, n);
     SyncPipe<HardEvent::MTE2_S>();
+    // 遍历当前tile的列号
     for (uint32_t i = 0; i < n; ++i) {
+      // 取得这条边对应的原矩阵列号
       const uint64_t col = static_cast<uint64_t>(input.GetValue(i));
+      // 只统计属于当前band的列号
       if (col >= first && col - first < cols) {
+        // 将全局列号转换为band内部下标
         const uint32_t c = col - first;
+        // 对应列的计数加1
         hist.SetValue(c, hist.GetValue(c) + 1);
       }
     }

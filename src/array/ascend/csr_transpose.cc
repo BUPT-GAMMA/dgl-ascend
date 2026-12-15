@@ -103,8 +103,10 @@ CSRMatrix Transpose(CSRMatrix csr) {
 #ifdef DGL_USE_PYTORCH_NPU_STREAM
   RECORD_FUNCTION("dgl::CSRTranspose[Ascend]", std::vector<c10::IValue>());
 #endif
+  // 获取CSR所在的设备。
   const auto ctx = csr.indptr->ctx;
   CHECK_EQ(ctx.device_type, kDGLAscend);
+  // 获取边数
   const int64_t nnz = csr.indices->shape[0];
   CHECK_GE(nnz, 0);
   CHECK_LE(nnz, std::numeric_limits<IdType>::max());
@@ -114,10 +116,15 @@ CSRMatrix Transpose(CSRMatrix csr) {
   CHECK_LE(csr.num_cols, std::numeric_limits<IdType>::max());
   CHECK_LT(csr.num_cols, std::numeric_limits<int64_t>::max())
       << "CSRTranspose indptr length overflow";
+  // 新行指针长度为原列数+1
   auto ptr = NewTransposeArray(csr.num_cols + 1, csr.indptr->dtype, ctx, true);
+  // 新列号数组长度为nnz
   auto idx = NewTransposeArray(nnz, csr.indices->dtype, ctx, true);
+  // 新边编号数组长度也为nnz
   auto data = NewTransposeArray(nnz, csr.indices->dtype, ctx, true);
+  // 获取当前Ascend执行流
   auto stream = csr_host::CurrentStream(ctx);
+  // 没有边的特殊情况
   if (nnz == 0) {
     const uint32_t cores = csr_host::BlockCount(ctx, csr.num_cols + 1, 2048);
     const auto zero = sizeof(IdType) == 4 ? aclrtlaunch_csr_transpose_zero_int32
@@ -143,12 +150,18 @@ CSRMatrix Transpose(CSRMatrix csr) {
   auto offsets = NewTransposeArray(cores * max_stride, count_type, ctx);
   const uint32_t max_tiles = (max_cols + kPrefixColumns - 1) / kPrefixColumns;
   auto carry = NewTransposeArray(8 * (1 + max_tiles), count_type, ctx);
+  // 根据索引类型和计数类型选择一整套Kernel
   const auto& kernels = sizeof(IdType) == 4 ? kInt32 : (wide ? kInt64Wide : kInt64);
+  // 判断原CSR是否拥有显式边编号
   const bool has_data = CSRHasData(csr);
   void* input_data = has_data ? csr.data->data : csr.indices->data;
+  // 每轮处理原矩阵的一段列
   for (uint64_t first = 0; first < static_cast<uint64_t>(csr.num_cols);
        first += band) {
+    // 当前band的实际列数
     const uint32_t cols = std::min<uint64_t>(band, csr.num_cols - first);
+    // 多个Count核时，可以按512列划分Prefix核。
+    // 如果只有一个Count核，则只启动一个Prefix核。
     const uint32_t tiles = cores > 1 ? (cols + kPrefixColumns - 1) / kPrefixColumns : 1;
     TRANSPOSE_ACL(kernels.count(cores, stream, csr.indices->data, counts->data,
                                 nnz, first, cols));
@@ -156,14 +169,19 @@ CSRMatrix Transpose(CSRMatrix csr) {
       TRANSPOSE_ACL(kernels.reduce(tiles, stream, counts->data, carry->data,
                                    cores, first, cols));
     }
+    // 计算全局行指针和各核的写入起点。
     TRANSPOSE_ACL(kernels.prefix(tiles, stream, counts->data, offsets->data,
                                  ptr->data, carry->data, cores, first, cols));
+    // 每个核遍历自己负责的源边，
+    // 生成转置后的列号与边编号
     TRANSPOSE_ACL(kernels.scatter(cores, stream, csr.indptr->data, csr.indices->data,
                                   input_data, offsets->data, idx->data, data->data,
                                   csr.num_rows, nnz, first, cols, has_data));
   }
-  // Retain workspace until queued kernels complete (including the final band).
+  // 所有Kernel都提交到同一个stream。
+  // 最后统一等待完成。
   TRANSPOSE_ACL(aclrtSynchronizeStream(stream));
+  // true表示输出CSR具有行内列号有序标记
   return CSRMatrix(csr.num_cols, csr.num_rows, ptr, idx, data, true);
 #else
   LOG(FATAL) << "Ascend support is not compiled.";
