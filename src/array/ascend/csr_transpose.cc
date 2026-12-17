@@ -86,11 +86,15 @@ NDArray NewTransposeArray(int64_t size, DGLDataType dtype, DGLContext ctx,
   if (output) {
     const auto options = at::TensorOptions().device(device).dtype(
         dtype.bits == 32 ? at::kInt : at::kLong);
+    // 直接创建Pytorch Tensor
     auto tensor = std::make_unique<at::Tensor>(
         csr_host::NewTensor(size, options, dtype.bits / 8, "CSRTranspose"));
+    // 用Tensor的数据地址建立DGL数组描述对象。
     auto container = csr_host::VectorContainer(tensor->data_ptr(), size, dtype, ctx);
+    // 保存Tensor的所有者，使得设备内存不会提前释放
     container->manager_ctx = tensor.release();
     container->deleter = DeleteTransposeTensor;
+    // 对DGL表现为NDArray
     return NDArray(container.release());
   }
 #endif
@@ -136,6 +140,7 @@ CSRMatrix Transpose(CSRMatrix csr) {
   CHECK_GT(csr.num_rows, 0);
   CHECK_GT(csr.num_cols, 0);
   const uint32_t cores = csr_host::BlockCount(ctx, nnz, 2048);
+  // Band 这一轮一起处理哪些原列，控制直方图等缓冲大小
   // Bands bound UB usage for wide matrices. All inter-band prefix state is
   // device-resident; only shape metadata controls the host launch loop.
   // Counts and absolute offsets must represent E, independently of the ID
@@ -145,6 +150,7 @@ CSRMatrix Transpose(CSRMatrix csr) {
   const uint32_t max_cols = std::min<int64_t>(csr.num_cols, band);
   const uint32_t max_stride = (max_cols + 7) / 8 * 8;
   DGLDataType count_type{kDGLInt, static_cast<uint8_t>(wide ? 64 : 32), 1};
+  // kPrefixColums: 启用并行前缀时，每个列块最多负责多少列
   constexpr uint32_t kPrefixColumns = 512;
   auto counts = NewTransposeArray((cores + 1) * max_stride, count_type, ctx);
   auto offsets = NewTransposeArray(cores * max_stride, count_type, ctx);
@@ -198,7 +204,8 @@ template <>
 CSRMatrix CSRTranspose<kDGLAscend, int64_t>(CSRMatrix csr) {
   return Transpose<int64_t>(csr);
 }
-
+// PyTorch 注册的图对象访问接口
+// 输入 DGL 图 handle，返回 PyTorch Tensor
 #ifdef DGL_USE_PYTORCH_NPU_STREAM
 std::tuple<std::vector<at::Tensor>, int64_t, int64_t> TryTransposeGraph(
     int64_t handle, int64_t etype, bool transpose) {
@@ -206,9 +213,12 @@ std::tuple<std::vector<at::Tensor>, int64_t, int64_t> TryTransposeGraph(
   auto graph = csr_host::GraphOwner(handle);
   if (!graph || graph->Context().device_type != kDGLAscend) return {};
   auto unit = csr_host::Relation(graph, etype);
+  // 根据transpose决定目标稀疏格式。
   const auto target = transpose ? CSC_CODE : CSR_CODE;
+  // 确定可以通过哪种源格式进行转置。
   const auto source = transpose ? CSR_CODE : CSC_CODE;
   if (!unit || !(unit->GetAllowedFormats() & target)) return {};
+  // 获取或创建目标格式
   const auto formats = unit->GetCreatedFormats();
   const bool materialize = !(formats & target);
   if (materialize && (!(formats & source) || (formats & COO_CODE)))
@@ -220,12 +230,14 @@ std::tuple<std::vector<at::Tensor>, int64_t, int64_t> TryTransposeGraph(
     TORCH_CHECK(c10_npu::npuSynchronizeDevice(true),
                 "CSRTranspose producer synchronization failed");
   }
+  // 让DGL使用正常的格式缓存机制
   const auto csr = transpose ? unit->GetCSCMatrix(0) : unit->GetCSRMatrix(0);
   std::vector<at::Tensor> result;
   for (const auto& array : {csr.indptr, csr.indices, csr.data}) {
     const auto* tensor = TransposeTensorOwner(array);
     if (!tensor) return {};
-    // Share Storage like the DGL export, with independent tensor metadata.
+    // 创建共享Storage的Tensor别名，
+    // 不进行设备内数据复制
     result.push_back(tensor->alias());
   }
   if (!materialize) {

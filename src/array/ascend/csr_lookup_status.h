@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <unordered_map>
 
+// 将每个核的错误状态传回Host
 // Some torch_npu headers expose an older subset of the ACL runtime API.
 extern "C" aclError aclrtHostRegister(void*, uint64_t, aclrtHostRegisterType,
                                       void**) __attribute__((weak));
@@ -26,16 +27,21 @@ struct CSRLookupStatus {
 
   explicit CSRLookupStatus(aclrtContext ctx) : context(ctx) {
     void* page = nullptr;
+    // 首先尝试建立映射Host内存
     if (aclrtHostRegister && aclrtHostUnregister &&
         posix_memalign(&page, 4096, 4096) == 0) {
+      // 注册一页Host内存，并获得NPU映射地址
       if (aclrtHostRegister(page, 4096, ACL_HOST_REGISTER_MAPPED, &mapped) ==
           ACL_SUCCESS) {
+        // 保存CPU可以访问的原始Host地址
         data = static_cast<uint64_t*>(page);
         return;
       }
       std::free(page);
       mapped = nullptr;
     }
+    // 映射方案不可用时，
+    // 使用普通锁页Host内存
     CHECK_EQ(aclrtMallocHost(reinterpret_cast<void**>(&data), 512), ACL_SUCCESS);
   }
   CSRLookupStatus(const CSRLookupStatus&) = delete;
