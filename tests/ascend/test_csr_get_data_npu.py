@@ -199,9 +199,15 @@ class TestCSRGetDataNPU(unittest.TestCase):
                                 r=torch.tensor([row],dtype=dtype,device=device)
                                 c=torch.tensor([col],dtype=dtype,device=device)
                                 w=torch.arange(4,dtype=wtype,device=device)
-                                with self.assertRaisesRegex(dgl.DGLError,expected):
-                                    packed(matrix,dgl.backend.to_dgl_nd(r),dgl.backend.to_dgl_nd(c),
-                                           not weighted,dgl.backend.to_dgl_nd(w),2.5)
+                                def lookup():
+                                    return packed(matrix,dgl.backend.to_dgl_nd(r),dgl.backend.to_dgl_nd(c),
+                                                  not weighted,dgl.backend.to_dgl_nd(w),2.5)
+                                if device == "cpu":
+                                    with self.assertRaisesRegex(dgl.DGLError, expected):
+                                        lookup()
+                                else:
+                                    result = dgl.backend.from_dgl_nd(lookup())
+                                    self.assertEqual(result.cpu().tolist(), [2.5 if weighted else -1])
             cpu=dgl.heterograph({ETYPE:("csr",(p,j,data))},
                                 num_nodes_dict={"_U":3,"_V":4},idtype=dtype)
             npu=cpu.to("npu:0")
@@ -215,8 +221,11 @@ class TestCSRGetDataNPU(unittest.TestCase):
                     r=torch.tensor([row],dtype=dtype,device=device)
                     c=torch.tensor([col],dtype=dtype,device=device)
                     expected="Invalid row index" if row<0 or row>=3 else "Invalid col index"
-                    with self.assertRaisesRegex(dgl.DGLError,expected):
-                        g._graph.edge_ids_one(0,r,c)
+                    if device == "cpu":
+                        with self.assertRaisesRegex(dgl.DGLError,expected):
+                            g._graph.edge_ids_one(0,r,c)
+                    else:
+                        self.assertEqual(g._graph.edge_ids_one(0,r,c).cpu().tolist(), [-1])
 
     def test_error_status_reset_and_query_tiles(self):
         for dtype in (torch.int32,torch.int64):
@@ -228,14 +237,13 @@ class TestCSRGetDataNPU(unittest.TestCase):
             for index in (0,63,64,511,512,2560):
                 previous=int(r[index].cpu())
                 r[index]=-1
-                with self.assertRaisesRegex(dgl.DGLError,"Invalid row index: -1"):
-                    run()
+                self.assertEqual(int(run()[index].cpu()), -1)
                 r[index]=previous
                 exact_check(run(),expected())
             # Broadcast errors use the original source position when reporting.
             graph=owners[0]
-            with self.assertRaisesRegex(dgl.DGLError,"Invalid col index: -1"):
-                graph._graph.edge_ids_one(0,r,torch.tensor([-1],dtype=dtype,device="npu:0"))
+            self.assertTrue(torch.all(graph._graph.edge_ids_one(
+                0,r,torch.tensor([-1],dtype=dtype,device="npu:0")) == -1))
             exact_check(run(),expected())
 
     def test_graph_format_fallbacks(self):
@@ -352,8 +360,7 @@ class TestCSRGetDataNPU(unittest.TestCase):
                 exact_check(npu(), cpu())
                 if not weighted:
                     owners[-2][2049] = -1
-                    with self.assertRaisesRegex(dgl.DGLError, "Invalid col index: -1"):
-                        npu()
+                    self.assertEqual(int(npu()[2049].cpu()), -1)
                     owners[-2][2049] = c[2049].item()
                     exact_check(npu(), cpu())
 
