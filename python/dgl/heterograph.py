@@ -3245,8 +3245,39 @@ class DGLGraph(object):
         is_int = isinstance(u, numbers.Integral) and isinstance(
             v, numbers.Integral
         )
-        srctype, _, dsttype = self.to_canonical_etype(etype)
+        canonical = self.to_canonical_etype(etype)
+        srctype, _, dsttype = canonical
+        tried_csr = False
+        if (return_uv and F.backend_name == "pytorch"
+                and F.is_tensor(u) and F.is_tensor(v)
+                and u.device.type == "npu" and v.device.type == "npu"
+                and u.numel() and v.numel()):
+            etid = self._etypes_invmap.get(canonical)
+            if etid is not None:
+                # The native guard validates graph metadata in one call. A
+                # rejected shortcut still goes through prepare_tensor below.
+                tried_csr = True
+                result = self._graph._try_csr_edge_ids_all(etid, u, v)
+                if result is not None:
+                    return result
         u = utils.prepare_tensor(self, u, "u")
+        # CSRGetDataAndIndices validates every consumed NPU query itself.
+        # Avoid the legacy HasVertices compare and duplicate device reductions.
+        if (return_uv and F.backend_name == "pytorch"
+                and F.device_type(F.context(u)) == "npu"):
+            v = utils.prepare_tensor(self, v, "v")
+            if not len(u) or not len(v):
+                # Empty broadcasting consumes no queries, so validate the
+                # remaining IDs here to preserve the public API's checks.
+                for ids, ntype, name in ((u, srctype, "u"), (v, dsttype, "v")):
+                    if len(ids) and F.as_scalar(F.min(ids, 0)) < 0:
+                        raise DGLError("All IDs must be non-negative integers.")
+                    if len(ids) and F.as_scalar(F.max(ids, 0)) >= self.num_nodes(ntype):
+                        raise DGLError("{} contains invalid node IDs".format(name))
+            etid = self.get_etype_id(etype)
+            if tried_csr:
+                return self._graph._edge_ids_all_packed(etid, u, v)
+            return self._graph.edge_ids_all(etid, u, v)
         if F.as_scalar(F.sum(self.has_nodes(u, ntype=srctype), dim=0)) != len(
             u
         ):
