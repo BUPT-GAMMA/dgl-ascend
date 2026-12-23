@@ -19,9 +19,9 @@ class SDDMMCooKernel {
 public:
     __aicore__ inline void Run(AscendC::TPipe &pipe, GM_ADDR rowIndices, GM_ADDR indices, GM_ADDR inputLhs, GM_ADDR inputRhs, GM_ADDR edgeMap, GM_ADDR inputLhsOffset, GM_ADDR inputRhsOffset, GM_ADDR out, const SDDMMCooTilingData &tiling)
     {
-        blockEdgeBegin_ = tiling.numEdges * AscendC::GetBlockIdx() / tiling.blockNum;
-        blockEdgeEnd_ = tiling.numEdges * (AscendC::GetBlockIdx() + 1) / tiling.blockNum;
-        if (blockEdgeBegin_ >= blockEdgeEnd_ || tiling.numEdges == 0) return;
+        blockEdgeBegin_ = tiling.edgeNum * AscendC::GetBlockIdx() / tiling.blockNum;
+        blockEdgeEnd_ = tiling.edgeNum * (AscendC::GetBlockIdx() + 1) / tiling.blockNum;
+        if (blockEdgeBegin_ >= blockEdgeEnd_ || tiling.edgeNum == 0) return;
 
         operation_ = static_cast<SDDMMCooOp>(tiling.operation);
         dotReduceLength_ = tiling.reduceSize;

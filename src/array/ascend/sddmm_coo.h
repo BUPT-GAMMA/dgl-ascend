@@ -16,7 +16,7 @@ constexpr uint32_t COOBufferNum = 2;
 enum class SDDMMCooOp : uint32_t {Add, Sub, Mul, Div, CopyLhs, CopyRhs, Dot};
 
 struct SDDMMCooTilingData {
-    uint64_t numEdges;
+    uint64_t edgeNum;
     uint32_t lhsFeatureSize;
     uint32_t rhsFeatureSize;
     uint32_t outFeatureSize;      // 每条边的逐元素计算长度；dot 为 out_len * reduce_size。

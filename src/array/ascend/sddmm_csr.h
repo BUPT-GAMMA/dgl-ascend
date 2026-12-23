@@ -18,11 +18,11 @@ constexpr uint32_t CSRBufferNum = 2;
 enum class SDDMMCsrOp : uint32_t {Add, Sub, Mul, Div, CopyLhs, CopyRhs, Dot};
 
 struct SDDMMCsrTilingData {
-    uint64_t numRows;
-    uint64_t numEdges;
+    uint64_t rowNum;
+    uint64_t edgeNum;
     uint32_t lhsFeatureSize;
     uint32_t rhsFeatureSize;
-    uint32_t outFeatureSize;      // 每条边的逐元素计算长度；dot 为 out_len * reduce_size。
+    uint32_t outFeatureSize;      // FP32 kernel 的逐元素计算长度；dot 为 out_len * reduce_size。
     uint32_t tileEdgeNum;
     uint32_t tileSourceRowNum;   // 一个 tile 最多可加载的源节点行数。
     uint32_t lhsTarget;

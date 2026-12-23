@@ -18,10 +18,10 @@ class SDDMMCsrKernel {
 public:
     __aicore__ inline void Run(AscendC::TPipe &pipe, GM_ADDR indptr, GM_ADDR indices, GM_ADDR inputLhs, GM_ADDR inputRhs, GM_ADDR edgeMap, GM_ADDR inputLhsOffset, GM_ADDR inputRhsOffset, GM_ADDR out, const SDDMMCsrTilingData &tiling)
     {
-        numRows_ = tiling.numRows;
-        blockEdgeBegin_ = tiling.numEdges * AscendC::GetBlockIdx() / tiling.blockNum;
-        blockEdgeEnd_ = tiling.numEdges * (AscendC::GetBlockIdx() + 1) / tiling.blockNum;
-        if (blockEdgeBegin_ >= blockEdgeEnd_ || tiling.numEdges == 0) return;
+        rowNum_ = tiling.rowNum;
+        blockEdgeBegin_ = tiling.edgeNum * AscendC::GetBlockIdx() / tiling.blockNum;
+        blockEdgeEnd_ = tiling.edgeNum * (AscendC::GetBlockIdx() + 1) / tiling.blockNum;
+        if (blockEdgeBegin_ >= blockEdgeEnd_ || tiling.edgeNum == 0) return;
 
         operation_ = static_cast<SDDMMCsrOp>(tiling.operation);
         dotReduceLength_ = tiling.reduceSize;
@@ -65,7 +65,7 @@ public:
         // 查找起始边对应的源节点行号
         uint64_t sourceRowBegin = 0;
         if constexpr (HasSourceOperand) {
-            uint64_t low = 0, high = numRows_;
+            uint64_t low = 0, high = rowNum_;
             while (low < high) {
                 const uint64_t mid = (low + high + 1) / 2;
                 if (static_cast<uint64_t>(indptrGm_.GetValue(mid)) <= blockEdgeBegin_) low = mid;
@@ -131,7 +131,7 @@ public:
                 // 获得 indptr[u+1]
                 while (GetSourceRowEdgeEnd(tileSourceRowBegin) <= edgeIndex) ++tileSourceRowBegin;
                 // 源节点不能超出当前核处理的边界
-                const uint64_t tileSourceRowEnd = Min(numRows_ - 1, tileSourceRowBegin + tileSourceRowNum_ - 1);
+                const uint64_t tileSourceRowEnd = Min(rowNum_ - 1, tileSourceRowBegin + tileSourceRowNum_ - 1);
                 tileEdgeCount = static_cast<uint32_t>(Min(tileEdgeCount, GetSourceRowEdgeEnd(tileSourceRowEnd) - edgeIndex));
                 uint64_t rowEnd;
                 do {
@@ -262,7 +262,7 @@ private:
         const uint64_t indptrIndex = sourceRow + 1;
         if (indptrIndex < indptrCacheBegin_ || indptrIndex >= indptrCacheEnd_) {
             indptrCacheBegin_ = indptrIndex / CSRUbIndptrElementNum * CSRUbIndptrElementNum;
-            indptrCacheEnd_ = Min(numRows_ + 1, indptrCacheBegin_ + CSRUbIndptrElementNum);
+            indptrCacheEnd_ = Min(rowNum_ + 1, indptrCacheBegin_ + CSRUbIndptrElementNum);
             const AscendC::DataCopyExtParams copyParams = {1, static_cast<uint32_t>((indptrCacheEnd_ - indptrCacheBegin_) * sizeof(IdType)), 0, 0, 0};
             AscendC::DataCopyPad(indptrLocal_, indptrGm_[indptrCacheBegin_], copyParams, AscendC::DataCopyPadExtParams<IdType>{false, 0, 0, 0});
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(mte2ToScalarMetadataEvent_);
@@ -569,7 +569,7 @@ private:
     AscendC::TBuf<AscendC::TPosition::VECCALC> broadcastTempBuf_, lhsOffsetBuf_, rhsOffsetBuf_;
     AscendC::LocalTensor<float> lhsLocal_, rhsLocal_;
     AscendC::LocalTensor<IdType> indptrLocal_, indicesLocal_, edgeMapLocal_;
-    uint64_t numRows_, blockEdgeBegin_, blockEdgeEnd_;
+    uint64_t rowNum_, blockEdgeBegin_, blockEdgeEnd_;
     uint64_t ubEdgeBegin_ = 0, ubEdgeEnd_ = 0;  // 一次性无法将边所有 indice Copy 进去，每次只能 Copy 一部分
     uint64_t indptrCacheBegin_ = 0, indptrCacheEnd_ = 0;  // 一次性无法将边所有 indptr Copy 进去，每次只能 Copy 一部分
     uint32_t tileEdgeNum_;          // 单个计算 tile 的最大边数。

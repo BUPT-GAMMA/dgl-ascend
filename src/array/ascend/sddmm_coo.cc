@@ -2,7 +2,6 @@
 
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
-#include <aclnnop/aclnn_cast.h>
 
 #ifdef DGL_USE_PYTORCH_NPU_STREAM
 #include <torch_npu/csrc/core/npu/NPUStream.h>
@@ -10,11 +9,11 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <memory>
 #include <optional>
 
 #include "../../runtime/workspace.h"
 #include "sddmm_coo.h"
+#include "utils.h"
 
 #define SDDMMCOO_DECLARE_ENTRY(Name) \
   extern "C" uint32_t aclrtlaunch_##Name(uint32_t, aclrtStream, void*, void*, void*, void*, void*, void*, void*, void*, void*);
@@ -41,29 +40,6 @@ const Launch Fp32Launchers[2][36] = {
     {SDDMMCOO_FOR_EACH_KEY(SDDMMCOO_F32_I64)}};
 #undef SDDMMCOO_F32_I32
 #undef SDDMMCOO_F32_I64
-
-void CheckAcl(aclError status) {
-  CHECK_EQ(status, ACL_SUCCESS) << "SDDMMCoo failed, aclError=" << status;
-}
-
-
-std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> CreateCastTensor(void* data, aclDataType type, int64_t count) {
-  const int64_t stride = 1; // 元素访问步长
-  auto* desc = aclCreateTensor(&count, 1, type, &stride, 0, ACL_FORMAT_ND,&count, 1, data);
-  CHECK(desc) << "SDDMMCoo failed to create cast tensor";
-  return {desc, aclDestroyTensor};
-}
-
-void CastFeatures(void* src, aclDataType src_type, void* dst, aclDataType dst_type, int64_t count, DGLContext ctx, aclrtStream stream) {
-  auto input = CreateCastTensor(src, src_type, count);
-  auto output = CreateCastTensor(dst, dst_type, count);
-  aclOpExecutor* executor = nullptr;
-  uint64_t workspace_bytes = 0;
-  CheckAcl(aclnnCastGetWorkspaceSize(input.get(), dst_type, output.get(), &workspace_bytes, &executor));
-  runtime::Workspace<void> cast_workspace(runtime::DeviceAPI::Get(ctx), ctx, workspace_bytes);
-  CheckAcl(aclnnCast(cast_workspace.get(), workspace_bytes, executor, stream));
-  CheckAcl(aclrtSynchronizeStream(stream));
-}
 
 uint64_t Align32(uint64_t bytes) { return (bytes + 31) / 32 * 32; }
 
@@ -100,7 +76,7 @@ uint64_t CalcRequiredBytes(const SDDMMCooTilingData& tiling, uint64_t features, 
 
 SDDMMCooTilingData MakeTiling(SDDMMCooOp operation, const BcastOff& bcast, const COOMatrix& coo, DGLContext ctx, int lhs_target, int rhs_target) {
   SDDMMCooTilingData tiling{};
-  tiling.numEdges = coo.col->shape[0];
+  tiling.edgeNum = coo.col->shape[0];
   tiling.lhsFeatureSize = bcast.lhs_len;
   tiling.rhsFeatureSize = bcast.rhs_len;
   tiling.outFeatureSize = bcast.out_len;
@@ -123,8 +99,8 @@ SDDMMCooTilingData MakeTiling(SDDMMCooOp operation, const BcastOff& bcast, const
   }
 
   int64_t core_count = 0;
-  CheckAcl(aclrtGetDeviceInfo(ctx.device_id, ACL_DEV_ATTR_VECTOR_CORE_NUM, &core_count));
-  tiling.blockNum = std::min<uint64_t>(core_count, tiling.numEdges);
+  CheckAcl(aclrtGetDeviceInfo(ctx.device_id, ACL_DEV_ATTR_VECTOR_CORE_NUM, &core_count), "SDDMMCoo");
+  tiling.blockNum = std::min<uint64_t>(core_count, tiling.edgeNum);
 
   int64_t device_ub_bytes = 0;
   const auto ub_status = aclrtGetDeviceInfo(ctx.device_id, static_cast<aclrtDevAttr>(204), &device_ub_bytes);
@@ -134,7 +110,7 @@ SDDMMCooTilingData MakeTiling(SDDMMCooOp operation, const BcastOff& bcast, const
   const bool has_source = lhs_target == 0 || rhs_target == 0;
   const bool has_destination = lhs_target == 2 || rhs_target == 2;
   const uint32_t index_count = has_source + has_destination + tiling.hasEdgeMap;
-  const uint64_t edges_per_core = (tiling.numEdges + tiling.blockNum - 1) / tiling.blockNum;
+  const uint64_t edges_per_core = (tiling.edgeNum + tiling.blockNum - 1) / tiling.blockNum;
   // row、col 和 edge_map 共用按边划分的缓存窗口。
   tiling.ubEdgeIndexNum = index_count == 0 ? 0 : std::max<uint64_t>(1, std::min<uint64_t>(edges_per_core, COOEdgeIndexMaxBytes / (index_count * id_bytes)));
   const uint64_t index_bytes = index_count * Align32(tiling.ubEdgeIndexNum * id_bytes);
