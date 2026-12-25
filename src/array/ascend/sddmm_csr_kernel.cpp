@@ -111,8 +111,8 @@ public:
             pipe.InitBuffer(rhsOffsetBuf_, localFeatureStride_ * sizeof(int64_t));
         }
 
-        const bool lhsNeedsGather = PrepareGatherOffsetsIfNeeded(hasLhsOffset, lhsFeatureLength_, lhsOffsetsGm_, lhsOffsetBuf_);
-        const bool rhsNeedsGather = PrepareGatherOffsetsIfNeeded(hasRhsOffset, rhsFeatureLength_, rhsOffsetsGm_, rhsOffsetBuf_);
+        const auto lhsBroadcast = PrepareBroadcast<LhsTarget>(hasLhsOffset, lhsFeatureLength_, lhsOffsetsGm_, lhsOffsetBuf_);
+        const auto rhsBroadcast = PrepareBroadcast<RhsTarget>(hasRhsOffset, rhsFeatureLength_, rhsOffsetsGm_, rhsOffsetBuf_);
         for (uint32_t bufferIndex = 0; bufferIndex < CSRBufferNum; ++bufferIndex) SetForBuffer(bufferIndex);
         uint64_t sourceRow = sourceRowBegin;
         uint32_t tileIndex = 0;
@@ -145,8 +145,8 @@ public:
             auto lhsTile = lhsLocal_[bufferSlot * lhsTileElements_];
             auto rhsTile = rhsLocal_[bufferSlot * rhsTileElements_];
             const uint32_t outputLocalOffset = BothOperandsUseSource ? tileSourceRowNum_ * localFeatureStride_ : 0;
-            if (!OperationIsCopy()) CopyOperand<LhsTarget>(lhsTile, lhsGm_, lhsFeatureLength_, lhsOffsetBuf_, lhsNeedsGather, edgeIndex, tileEdgeCount, tileSourceRowBegin, tileSourceRowCount);
-            CopyOperand<RhsTarget>(rhsTile, rhsGm_, rhsFeatureLength_, rhsOffsetBuf_, rhsNeedsGather, edgeIndex, tileEdgeCount, tileSourceRowBegin, tileSourceRowCount);
+            if (!OperationIsCopy()) CopyOperand<LhsTarget>(lhsTile, lhsGm_, lhsFeatureLength_, lhsOffsetBuf_, lhsBroadcast, edgeIndex, tileEdgeCount, tileSourceRowBegin, tileSourceRowCount);
+            CopyOperand<RhsTarget>(rhsTile, rhsGm_, rhsFeatureLength_, rhsOffsetBuf_, rhsBroadcast, edgeIndex, tileEdgeCount, tileSourceRowBegin, tileSourceRowCount);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(mte2ToVectorEvents_[bufferSlot]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(mte2ToVectorEvents_[bufferSlot]);
             // 输出会直接放在 rhsTile 里面
@@ -324,6 +324,17 @@ private:
     __aicore__ inline void CopyInPaddedDotFeatures(const AscendC::LocalTensor<float> &localData, const AscendC::GlobalTensor<float> &globalData, uint32_t inputFeatureSize, uint64_t edgeIndex, uint32_t rowCount, uint64_t tileSourceRowBegin) {
         const AscendC::DataCopyExtParams copyParams{static_cast<uint16_t>(dotFeatureCount_), dotReduceLength_ * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
         const AscendC::DataCopyPadExtParams<float> padParams{true, 0, static_cast<uint8_t>(dotGroupStride_ - dotReduceLength_), 0};
+        if constexpr (Target == 0 || (Target == 1 && !HasEdgeMap)) {
+            if (rowCount > 1) {
+                // 950 DMA 按行循环，每行内仍按归约组搬运并补零。行步长单位为字节。
+                const uint64_t firstRow = Target == 0 ? tileSourceRowBegin : edgeIndex;
+                const AscendC::LoopModeParams rows{rowCount, 1, inputFeatureSize * sizeof(float), localFeatureStride_ * sizeof(float), 0, 0};
+                AscendC::SetLoopModePara(rows, AscendC::DataCopyMVType::OUT_TO_UB);
+                AscendC::DataCopyPad(localData, globalData[firstRow * inputFeatureSize], copyParams, padParams);
+                AscendC::ResetLoopModePara(AscendC::DataCopyMVType::OUT_TO_UB);
+                return;
+            }
+        }
         for (uint32_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
             const uint64_t row = GetFeatureRow<Target>(edgeIndex, rowIndex, tileSourceRowBegin);
             AscendC::DataCopyPad(localData[rowIndex * localFeatureStride_], globalData[row * inputFeatureSize], copyParams, padParams);
@@ -350,10 +361,20 @@ private:
         }
     }
 
-    __aicore__ inline bool PrepareGatherOffsetsIfNeeded(bool hasOffset, uint32_t inputFeatureSize, const AscendC::GlobalTensor<int64_t> &offsets, AscendC::TBuf<AscendC::TPosition::VECCALC> &offsetBuf) {
-        if constexpr (!UseBroadcast) return false;
+    enum class BroadcastMode { None, Gather, ScalarDma };
+
+    template <uint32_t Target>
+    __aicore__ inline BroadcastMode PrepareBroadcast(bool hasOffset, uint32_t inputFeatureSize, const AscendC::GlobalTensor<int64_t> &offsets, AscendC::TBuf<AscendC::TPosition::VECCALC> &offsetBuf) {
+        if constexpr (!UseBroadcast) return BroadcastMode::None;
         // 广播只扩展长度为 1 的轴。元素数相同的一侧可直接搬入计算缓冲区。
-        if (inputFeatureSize == outFeatureLength_) return false;
+        if (inputFeatureSize == outFeatureLength_) return BroadcastMode::None;
+        if constexpr (Target == 0 || (Target == 1 && !HasEdgeMap)) {
+            if (inputFeatureSize == 1 && dotGroupStride_ == 1) {
+                // 输入在本次 kernel 内只读，每核在首次 NDDMA 前刷新一次缓存。
+                if ASCEND_IS_AIV { AscendC::NdDmaDci(); }
+                return BroadcastMode::ScalarDma;
+            }
+        }
         // 将 offsets 单位从元素转换为字节
         const uint32_t gatherCount = dotGroupStride_ != dotReduceLength_ ? localFeatureStride_ : outFeatureLength_;
         auto byteOffsets = offsetBuf.Get<int32_t>();
@@ -374,15 +395,23 @@ private:
         } else {
             AscendC::Duplicate(byteOffsets, int32_t{0}, gatherCount);
         }
-        return true;
+        return BroadcastMode::Gather;
     }
 
     template <uint32_t Target>
-    __aicore__ inline void CopyOperand(const AscendC::LocalTensor<float> &localData, const AscendC::GlobalTensor<float> &globalData, uint32_t inputFeatureSize, AscendC::TBuf<AscendC::TPosition::VECCALC> &offsetBuf, bool needsGather, uint64_t edgeIndex, uint32_t edgeCount, uint64_t tileSourceRowBegin, uint32_t tileSourceRowCount) {
+    __aicore__ inline void CopyOperand(const AscendC::LocalTensor<float> &localData, const AscendC::GlobalTensor<float> &globalData, uint32_t inputFeatureSize, AscendC::TBuf<AscendC::TPosition::VECCALC> &offsetBuf, BroadcastMode broadcast, uint64_t edgeIndex, uint32_t edgeCount, uint64_t tileSourceRowBegin, uint32_t tileSourceRowCount) {
         const uint32_t rowCount = Target == 0 ? tileSourceRowCount : edgeCount;
         if constexpr (UseBroadcast) {
-            // 广播时搬运操作数
-            if (needsGather) {
+            if (broadcast == BroadcastMode::ScalarDma) {
+                const uint64_t firstRow = Target == 0 ? tileSourceRowBegin : edgeIndex;
+                // 内层重复同一个标量，外层前进一个 GM 元素；UB 行尾按原布局补零。
+                const uint8_t rightPad = static_cast<uint8_t>(localFeatureStride_ - outFeatureLength_);
+                const AscendC::NdDmaLoopInfo<2> loops{{0, 1}, {1, localFeatureStride_},
+                    {outFeatureLength_, rowCount}, {0, 0}, {rightPad, 0}};
+                AscendC::DataCopy<float, 2>(localData, globalData[firstRow], AscendC::NdDmaParams<float, 2>{loops, 0.0F});
+                return;
+            }
+            if (broadcast == BroadcastMode::Gather) {
                 auto temp = broadcastTempBuf_.Get<float>();
                 const uint32_t inputStride = AlignedFeature(inputFeatureSize);
                 CopyInFeatures<Target>(temp, globalData, inputFeatureSize, edgeIndex, rowCount, tileSourceRowBegin);
@@ -553,8 +582,13 @@ private:
     __aicore__ inline void CopyOutputRows(const AscendC::LocalTensor<float> &data, uint64_t edgeIndex, uint32_t edgeCount, uint32_t width, uint32_t stride) {
         const uint32_t rowBytes = width * sizeof(float);
         if constexpr (!HasEdgeMap) {
-            const AscendC::DataCopyExtParams copyParams = width == stride  ? AscendC::DataCopyExtParams{1, edgeCount * rowBytes, 0, 0, 0} : AscendC::DataCopyExtParams{static_cast<uint16_t>(edgeCount), rowBytes, 0, 0, 0};
-            AscendC::DataCopyPad(outGm_[edgeIndex * width], data, copyParams);
+            const AscendC::DataCopyExtParams copyParams{static_cast<uint16_t>(edgeCount), rowBytes, 0, 0, 0};
+            auto dst = outGm_[edgeIndex * width];
+            if (width == stride) {
+                AscendC::DataCopyPad<float, AscendC::PaddingMode::Compact>(dst, data, copyParams);
+            } else {
+                AscendC::DataCopyPad(dst, data, copyParams);
+            }
         } else {
             for (uint32_t row = 0; row < edgeCount; ++row) {
                 AscendC::DataCopyPad(outGm_[GetOutputEdge(edgeIndex, row) * width], data[row * stride], AscendC::DataCopyExtParams{1, rowBytes, 0, 0, 0});
