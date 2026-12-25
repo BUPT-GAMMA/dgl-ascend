@@ -19,16 +19,6 @@ using namespace dgl::runtime;
 
 namespace dgl {
 namespace aten {
-#ifdef DGL_USE_ASCEND
-// Ascend-specific CSR selection and dispatch stay in the Ascend implementation.
-bool TrySDDMMAscend(
-    const std::string& op, HeteroGraphPtr graph, NDArray lhs, NDArray rhs,
-    NDArray out, int lhs_target, int rhs_target);
-bool TrySDDMMHeteroAscend(
-    const std::string& op, HeteroGraphPtr graph,
-    const std::vector<NDArray>& lhs, const std::vector<NDArray>& rhs,
-    const std::vector<NDArray>& out, int lhs_target, int rhs_target);
-#endif
 namespace {}  // namespace
 
 /** @brief Generalized Sparse Matrix-Matrix Multiplication. */
@@ -237,7 +227,7 @@ void SpMMHetero(
   }
   const auto& bcast = CalcBcastOff(op, ufeat_etype0, efeat_etype0);
 
-  ATEN_XPU_SWITCH_CUDA(graph->Context().device_type, XPU, "SpMM", {
+  ATEN_XPU_SWITCH_CUDA_ASCEND(graph->Context().device_type, XPU, "SpMM", {
     ATEN_ID_TYPE_SWITCH(
         graph->DataType(), IdType, {
           ATEN_FLOAT_TYPE_SWITCH_16BITS(
@@ -261,9 +251,6 @@ void SpMMHetero(
 void SDDMM(
     const std::string& op, HeteroGraphPtr graph, NDArray lhs, NDArray rhs,
     NDArray out, int lhs_target, int rhs_target) {
-#ifdef DGL_USE_ASCEND
-  if (TrySDDMMAscend(op, graph, lhs, rhs, out, lhs_target, rhs_target)) return;
-#endif
   // TODO(zihao): format tuning
   SparseFormat format = graph->SelectFormat(0, COO_CODE);
   const auto& bcast = CalcBcastOff(op, lhs, rhs);
@@ -306,10 +293,6 @@ void SDDMMHetero(
     const std::string& op, HeteroGraphPtr graph, std::vector<NDArray> lhs,
     std::vector<NDArray> rhs, std::vector<NDArray> out, int lhs_target,
     int rhs_target) {
-#ifdef DGL_USE_ASCEND
-  if (TrySDDMMHeteroAscend(
-          op, graph, lhs, rhs, out, lhs_target, rhs_target)) return;
-#endif
   SparseFormat format = graph->SelectFormat(0, COO_CODE);
 
   std::vector<dgl_type_t> lhs_eid;

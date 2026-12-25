@@ -11,10 +11,9 @@
  *   cross-block reduction.
  * - Per row, the CSR window [off, off+deg) of indices (and data) is
  *   bulk-copied GM -> UB with DataCopyPad via VECIN queues, sampled with
- *   scalar reads from the DeQue'd LocalTensor (the DeQue-then-scalar
- *   pattern sddmm_binary_kernel uses reliably), and picked triples are
- *   staged in VECCALC buffers and copied out through the VECOUT queue
- *   one complete Alloc/EnQue/DeQue/Free cycle at a time.
+ *   scalar reads from the dequeued LocalTensor. Selected triples are
+ *   staged in VECCALC buffers and copied through the VECOUT queue in
+ *   complete Alloc/EnQue/DeQue/Free cycles.
  * - Rows whose degree exceeds the UB window fall back to direct-GM
  *   sampling (v1 path), keeping memory bounded for skewed graphs.
  * - Out-of-range row ids are dropped as empty rows (defense in depth,

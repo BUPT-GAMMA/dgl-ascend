@@ -274,17 +274,17 @@ class GSpMM_hetero(th.autograd.Function):
             gidx, op, reduce_op, X_len, feats
         )
         X, Y = feats[:X_len], feats[X_len:]
-        # TODO (Israt): check target to decide src_id/dst_id?
-        src_id, dst_id = gidx.metagraph.find_edge(0)
-        reduce_last = _need_reduce_last_dim(X[src_id], Y[dst_id])
+        # X is indexed by node type, Y by relation type.
+        src_id, _ = gidx.metagraph.find_edge(0)
+        reduce_last = _need_reduce_last_dim(X[src_id], Y[0])
         X_shape = tuple(
             [X[i].shape if X[i] is not None else None for i in range(X_len)]
         )
         Y_shape = tuple(
             [Y[i].shape if Y[i] is not None else None for i in range(len(Y))]
         )
-        dtype = X[src_id].dtype if X[src_id] is not None else Y[dst_id].dtype
-        device = X[src_id].device if X[src_id] is not None else Y[dst_id].device
+        feature = Y[0] if op == "copy_rhs" else X[src_id]
+        dtype, device = feature.dtype, feature.device
         ctx.backward_cache = (
             gidx,
             op,
@@ -296,27 +296,11 @@ class GSpMM_hetero(th.autograd.Function):
             reduce_last,
             X_len,
         )
-        req_grad_X = tuple(
-            [
-                X[i].requires_grad if X[i] is not None else False
-                for i in range(X_len)
-            ]
-        )
-        req_grad_Y = tuple(
-            [
-                Y[i].requires_grad if Y[i] is not None else False
-                for i in range(len(Y))
-            ]
-        )
-
-        # checking the first relation to decide for all the relations
-        if not spmm_cache_argX(
-            op, reduce_op, req_grad_X[src_id], req_grad_Y[dst_id]
-        ):
+        req_grad_X = any(x is not None and x.requires_grad for x in X)
+        req_grad_Y = any(y is not None and y.requires_grad for y in Y)
+        if not spmm_cache_argX(op, reduce_op, req_grad_X, req_grad_Y):
             argX = tuple([None] * len(X))
-        if not spmm_cache_argY(
-            op, reduce_op, req_grad_X[src_id], req_grad_Y[dst_id]
-        ):
+        if not spmm_cache_argY(op, reduce_op, req_grad_X, req_grad_Y):
             argY = tuple([None] * len(X))
 
         ctx.save_for_backward(*feats, *argX, *argX_ntype, *argY, *argY_etype)

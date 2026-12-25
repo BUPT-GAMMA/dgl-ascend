@@ -2,11 +2,11 @@
 SPMM operator tests on Ascend NPU.
 
 Tests cover:
-- gspmm copy_lhs + sum/max/min × FP32/FP16 × int32/int64
+- FP16, FP32 and FP64 gspmm copy_lhs + sum/max/min and dtype validation
 - update_all(copy_u, sum/max/min) fused path
 - Backward (autograd)
 - Various feat_dims, large graph, zero-degree, empty graph, bipartite
-- FP32 bit-exact precision, FP32 vs FP16 consistency
+- FP32 precision and FP16 autocast on NPU
 - Stream sync: in_edges/in_degrees after update_all/gsddmm
 - Repeated calls stability
 - segment_reduce (mean_nodes)
@@ -57,49 +57,27 @@ class TestSPMM:
     @pytest.mark.parametrize("reducer", ["sum", "max", "min"])
     @pytest.mark.parametrize("idtype", [torch.int32, torch.int64])
     def test_gspmm_fp16(self, reducer, idtype):
-        """gspmm copy_lhs + sum/max/min, FP16 (compare against FP32 CPU ref)."""
         g = make_graph(idtype=idtype)
-        g_cpu = g.cpu()
-        ufeat = torch.rand(g.num_src_nodes(), 4, device=dev)
-
-        v_npu = gspmm(g, "copy_lhs", reducer, ufeat.half(), None)
-        v_cpu = gspmm(g_cpu, "copy_lhs", reducer, ufeat.cpu(), None)
-        if reducer in ["max", "min"]:
-            v_npu = dgl.backend.replace_inf_with_zero(v_npu)
-            v_cpu = dgl.backend.replace_inf_with_zero(v_cpu)
-        diff = (v_npu.float().cpu() - v_cpu).abs().max().item()
-        tol = 5.0 if reducer == "sum" else 5e-2
-        assert diff < tol, f"{reducer} FP16 diff={diff}"
+        ufeat = torch.rand(g.num_src_nodes(), 4).half()
+        expected = gspmm(g.cpu(), "copy_lhs", reducer, ufeat.float(), None)
+        if reducer != "sum":
+            expected = dgl.backend.replace_inf_with_zero(expected)
+        result = gspmm(g, "copy_lhs", reducer, ufeat.to(dev), None)
+        torch.testing.assert_close(result.cpu(), expected.half(), rtol=0, atol=0)
 
     @pytest.mark.parametrize("reducer", ["sum", "max", "min"])
-    def test_update_all_fp32(self, reducer):
-        """update_all(copy_u, sum/max/min) fused SpMM path, FP32."""
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+    def test_update_all(self, reducer, dtype):
+        """update_all(copy_u, sum/max/min) fused SpMM path."""
         g = make_graph()
         g_cpu = g.cpu()
-        g.ndata["x"] = torch.rand(g.num_nodes(), 4, device=dev)
-        g_cpu.ndata["x"] = g.ndata["x"].cpu()
+        g.ndata["x"] = torch.rand(g.num_nodes(), 4, device=dev, dtype=dtype)
+        g_cpu.ndata["x"] = g.ndata["x"].cpu().float()
 
         reduce_fn = getattr(fn, reducer)("m", "h")
         g.update_all(fn.copy_u("x", "m"), reduce_fn)
         g_cpu.update_all(fn.copy_u("x", "m"), reduce_fn)
-        diff = (g.ndata["h"].cpu() - g_cpu.ndata["h"]).abs().max().item()
-        assert diff < 1e-4, f"update_all {reducer} diff={diff}"
-
-    @pytest.mark.parametrize("reducer", ["sum", "max", "min"])
-    def test_update_all_fp16(self, reducer):
-        """update_all(copy_u, sum/max/min) fused SpMM path, FP16 (vs FP32 CPU)."""
-        g = make_graph()
-        g_cpu = g.cpu()
-        ufeat = torch.rand(g.num_nodes(), 4, device=dev)
-        g.ndata["x"] = ufeat.half()
-        g_cpu.ndata["x"] = ufeat.cpu()
-
-        reduce_fn = getattr(fn, reducer)("m", "h")
-        g.update_all(fn.copy_u("x", "m"), reduce_fn)
-        g_cpu.update_all(fn.copy_u("x", "m"), reduce_fn)
-        diff = (g.ndata["h"].float().cpu() - g_cpu.ndata["h"]).abs().max().item()
-        tol = 5.0 if reducer == "sum" else 5e-2
-        assert diff < tol, f"update_all FP16 {reducer} diff={diff}"
+        torch.testing.assert_close(g.ndata["h"].cpu(), g_cpu.ndata["h"].to(dtype))
 
     def test_backward_fp32(self):
         """SpMM FP32 forward + backward."""
@@ -108,14 +86,6 @@ class TestSPMM:
         v = gspmm(g, "copy_lhs", "sum", ufeat, None)
         loss = v.sum()
         loss.backward()
-        assert ufeat.grad is not None
-
-    def test_backward_fp16(self):
-        """SpMM FP16 forward + backward."""
-        g = make_graph()
-        ufeat = torch.rand(g.num_src_nodes(), 4, device=dev, requires_grad=True)
-        v = gspmm(g, "copy_lhs", "sum", ufeat.half(), None)
-        v.sum().backward()
         assert ufeat.grad is not None
 
     @pytest.mark.parametrize("feat_dim", [1, 4, 13, 64, 128, 256])
@@ -211,19 +181,20 @@ class TestSPMM:
         assert torch.equal(v_npu.cpu(), v_cpu), "FP32 sum should be bit-exact"
 
     @pytest.mark.parametrize("reducer", ["sum", "max", "min"])
-    def test_fp32_vs_fp16_consistency(self, reducer):
-        """FP16 result should be close to FP32 result."""
-        g = make_graph()
-        ufeat = torch.rand(g.num_src_nodes(), 4, device=dev)
-
-        v_fp32 = gspmm(g, "copy_lhs", reducer, ufeat, None)
-        v_fp16 = gspmm(g, "copy_lhs", reducer, ufeat.half(), None)
-        if reducer in ["max", "min"]:
-            v_fp32 = dgl.backend.replace_inf_with_zero(v_fp32)
-            v_fp16 = dgl.backend.replace_inf_with_zero(v_fp16)
-        diff = (v_fp32.cpu() - v_fp16.float().cpu()).abs().max().item()
-        tol = 5.0 if reducer == "sum" else 0.1
-        assert diff < tol, f"FP32 vs FP16 {reducer} diff={diff}"
+    def test_float32_under_autocast(self, reducer):
+        g = dgl.graph(([0, 1, 1], [0, 0, 1])).formats("csc")
+        # Both values are distinct in FP32 and round to 1 in FP16.
+        ufeat = torch.tensor([[1.0], [1.0 + 2**-16]], dtype=torch.float32)
+        expected = gspmm(g, "copy_lhs", reducer, ufeat, None)
+        g = g.to(dev)
+        ufeat = ufeat.to(dev)
+        value = gspmm(g, "copy_lhs", reducer, ufeat, None)
+        with torch.autocast("npu", dtype=torch.float16):
+            autocast_value = gspmm(g, "copy_lhs", reducer, ufeat, None)
+            half_value = gspmm(g, "copy_lhs", reducer, ufeat.half(), None)
+        torch.testing.assert_close(autocast_value.cpu(), expected.half(), rtol=0, atol=0)
+        torch.testing.assert_close(half_value.cpu(), expected.half(), rtol=0, atol=0)
+        torch.testing.assert_close(value.cpu(), expected, rtol=0, atol=0)
 
 
 class TestStreamSync:

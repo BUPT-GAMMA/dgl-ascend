@@ -83,27 +83,33 @@ class TestSDDMM:
         diff = (e_npu.cpu() - e_cpu).abs().max().item()
         assert diff < 1e-4, f"CSR {op} diff={diff}"
 
-    @pytest.mark.parametrize("op", ["dot", "copy_lhs", "copy_rhs"])
-    def test_sddmm_fp16(self, op):
+    @pytest.mark.parametrize("op", ["dot", "add", "sub", "mul", "div",
+                                     "copy_lhs", "copy_rhs"])
+    @pytest.mark.parametrize(
+        ("sparse_format", "idtype"),
+        [("coo", torch.int64), ("csr", torch.int32), ("csr", torch.int64)],
+    )
+    def test_sddmm_fp16(self, op, sparse_format, idtype):
         """SDDMM with FP16 features (compare against FP32 CPU ref)."""
         torch.npu.synchronize()
-        g = make_graph(idtype=torch.int64)
+        g = make_graph(idtype=idtype).formats(sparse_format)
         g_cpu = g.cpu()
-        lhs = torch.rand(g.num_src_nodes(), 4, device=dev)
-        rhs = torch.rand(g.num_src_nodes(), 4, device=dev)
+        lhs = torch.rand(g.num_src_nodes(), 72, device=dev).half()
+        rhs = (torch.rand(g.num_src_nodes(), 72, device=dev) + 0.5).half()
 
-        e_npu = gsddmm(g, op, lhs.half(), rhs.half(),
-                        lhs_target="u", rhs_target="v")
-        e_cpu = gsddmm(g_cpu, op, lhs.cpu(), rhs.cpu(),
-                        lhs_target="u", rhs_target="v")
-        diff = (e_npu.float().cpu() - e_cpu).abs().max().item()
-        assert diff < 5e-2, f"FP16 {op} diff={diff}"
+        e_npu = gsddmm(g, op, lhs, rhs, lhs_target="u", rhs_target="v")
+        e_cpu = gsddmm(
+            g_cpu, op, lhs.cpu().float(), rhs.cpu().float(),
+            lhs_target="u", rhs_target="v",
+        )
+        torch.testing.assert_close(e_npu.cpu(), e_cpu.half())
 
-    @pytest.mark.parametrize("feat_dim", [1, 4, 13, 64, 128])
-    def test_sddmm_dot_feat_dims(self, feat_dim):
+    @pytest.mark.parametrize("feat_dim", [1, 4, 13, 64, 65, 128, 129])
+    @pytest.mark.parametrize("sparse_format", ["coo", "csr"])
+    def test_sddmm_dot_feat_dims(self, feat_dim, sparse_format):
         """SDDMM dot with various feature dimensions."""
         torch.npu.synchronize()
-        g = make_graph(idtype=torch.int64)
+        g = make_graph(num_edges=513, idtype=torch.int64).formats(sparse_format)
         g_cpu = g.cpu()
         lhs = torch.rand(g.num_src_nodes(), feat_dim, device=dev)
         rhs = torch.rand(g.num_src_nodes(), feat_dim, device=dev)
@@ -113,6 +119,26 @@ class TestSDDMM:
                         lhs_target="u", rhs_target="v")
         diff = (e_npu.cpu() - e_cpu).abs().max().item()
         assert diff < 1e-3, f"feat_dim={feat_dim} diff={diff}"
+
+    @pytest.mark.parametrize(
+        ("lhs_feature", "rhs_feature"),
+        [
+            ((8, 13), (8, 13)),
+            ((2, 1, 65), (1, 3, 65)),
+            ((3, 1), (1, 1)),
+            ((2, 129), (2, 129)),
+            ((130, 13), (130, 13)),
+        ],
+    )
+    @pytest.mark.parametrize("sparse_format", ["coo", "csr"])
+    def test_sddmm_dot_group_alignment(self, lhs_feature, rhs_feature, sparse_format):
+        g = make_bipartite(num_edges=4097, idtype=torch.int32).formats(sparse_format)
+        lhs = torch.rand((g.num_src_nodes(),) + lhs_feature)
+        rhs = torch.rand((g.num_dst_nodes(),) + rhs_feature)
+
+        expected = gsddmm(g.cpu(), "dot", lhs, rhs)
+        actual = gsddmm(g, "dot", lhs.to(dev), rhs.to(dev))
+        torch.testing.assert_close(actual.cpu(), expected)
 
     def test_sddmm_bipartite(self):
         """SDDMM on bipartite graph."""
@@ -193,24 +219,34 @@ class TestSparseSDDMM:
     def teardown_method(self):
         torch.npu.synchronize()
 
-    def test_sparse_sddmm_coo_no_crash(self):
-        """dgl.sparse.sddmm with COO format does not crash on NPU."""
-        sp = make_sparse_coo()
-        mat1 = torch.rand(10, 4, device=dev)
-        mat2 = torch.rand(4, 8, device=dev)
-        result = dglsp.sddmm(sp, mat1, mat2)
-        assert result.val.shape[0] == 30
+    @pytest.mark.parametrize("sparse_format", ["coo", "csr"])
+    @pytest.mark.parametrize("idtype", [torch.int32, torch.int64])
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+    def test_sparse_sddmm_values(self, sparse_format, idtype, dtype):
+        row = torch.tensor([0, 0, 2, 2, 2], dtype=idtype)
+        col = torch.tensor([1, 2, 0, 1, 3], dtype=idtype)
+        val = torch.tensor([1, 2, -1, 0.5, 3], dtype=dtype)
+        if sparse_format == "csr":
+            indptr = torch.tensor([0, 2, 2, 5], dtype=idtype, device=dev)
+            sp = dglsp.from_csr(indptr, col.to(dev), val.to(dev), shape=(3, 4))
+        else:
+            sp = dglsp.from_coo(row.to(dev), col.to(dev), val.to(dev), shape=(3, 4))
 
-    def test_sparse_sddmm_csr_no_crash(self):
-        """dgl.sparse.sddmm with CSR format does not crash on NPU."""
-        sp = make_sparse_coo()
-        sp_csr = dglsp.from_coo(
-            sp.coo()[0].cpu(), sp.coo()[1].cpu(),
-            sp.val.cpu(), shape=sp.shape).to(dev)
-        mat1 = torch.rand(10, 4, device=dev)
-        mat2 = torch.rand(4, 8, device=dev)
-        result = dglsp.sddmm(sp_csr, mat1, mat2)
-        assert result.val.shape[0] == 30
+        mat1 = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=dtype)
+        mat2 = torch.tensor([[1, 2, 3, 4], [2, 4, 6, 8]], dtype=dtype)
+        result = dglsp.sddmm(sp, mat1.to(dev), mat2.to(dev))
+        expected = (mat1.float() @ mat2.float())[row.long(), col.long()]
+        torch.testing.assert_close(result.val.cpu(), expected.to(dtype) * val)
+
+    def test_sparse_softmax_broadcast_values(self):
+        row = torch.tensor([0, 0, 2, 2, 2], device=dev)
+        col = torch.tensor([1, 2, 0, 1, 3], device=dev)
+        val = torch.tensor([1.5, 1.0, -1.0, 0.5, 3.0])
+        sp = dglsp.from_coo(row, col, val.to(dev), shape=(3, 4))
+
+        result = dglsp.softmax(sp, dim=1)
+        expected = torch.cat([val[:2].softmax(0), val[2:].softmax(0)])
+        torch.testing.assert_close(result.val.cpu(), expected)
 
     def test_sparse_sddmm_shape_correct(self):
         """Output shape matches nnz regardless of dispatch path."""

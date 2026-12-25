@@ -57,7 +57,8 @@ inline static runtime::NDArray TorchTensorToDGLArray(torch::Tensor tensor) {
   // Ascend NPU's at::toDLPack has a bug for int32 tensor views where the
   // resulting DLManagedTensor may reference invalid storage after the
   // original tensor is destroyed. CPU and CUDA paths do not need this.
-  if (tensor.device().type() == c10::DeviceType::PrivateUse1) {
+  // torch_npu uses PyTorch's PrivateUse1 backend for NPU tensors.
+  if (tensor.is_privateuseone()) {
     tensor = tensor.clone();
   }
   return runtime::DLPackConvert::FromDLPack(at::toDLPack(tensor));

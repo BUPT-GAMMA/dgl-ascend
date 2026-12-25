@@ -50,15 +50,14 @@ def test_csr_get_data_via_update_all():
     expected = g_cpu.ndata['x']
 
     g_npu = g_cpu.to(device)
-    g_npu.ndata['x'] = feat.half().to(device)
+    g_npu.ndata['x'] = feat.to(device)
     g_npu.update_all(fn.copy_u('x', 'm'), fn.sum('m', 'x'))
-    result = g_npu.ndata['x'].cpu().float()
+    result = g_npu.ndata['x'].cpu()
 
     _check("csr_get_data_via_upate_all", result, expected)
 
 
 if __name__ == "__main__":
-    os.environ['DGL_SPMM_SUM_AIV_ONLY'] = '1'
     os.environ['DGL_SPMM_USE_PYTORCH_STREAM'] = '1'
     tests = [test_csr_get_data_basic, test_csr_get_data_via_update_all]
     failures = 0
@@ -69,7 +68,6 @@ if __name__ == "__main__":
         except AssertionError as e:
             print(f"  FAIL [{test.__name__}] {e}")
             failures += 1
-    os.environ['DGL_SPMM_SUM_AIV_ONLY'] = '0'
     os.environ['DGL_SPMM_USE_PYTORCH_STREAM'] = '0'
     print(f"\nResults: {len(tests) - failures}/{len(tests)} passed, {failures} failed")
 

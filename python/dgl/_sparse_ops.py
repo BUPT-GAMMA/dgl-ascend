@@ -223,18 +223,6 @@ def _gspmm(gidx, op, reduce_op, u, e):
     v_shp = (gidx.num_nodes(dsttype),) + infer_broadcast_shape(
         op, u_shp[1:], e_shp[1:]
     )
-    _is_npu = hasattr(F, "device_type") and F.device_type(ctx) == "npu"
-    if _is_npu:
-        # torch_npu may tag tensors produced by broadcast ops (e.g. `feat *
-        # norm`, then matmul) with a non-standard memory format even when
-        # `is_contiguous()` reports True. DGL kernels read raw data pointers
-        # and would see garbage (all-zero output). `.to(contiguous_format)`
-        # reliably clears the hidden memory-format tag.
-        import torch
-        if use_u and u is not None:
-            u = u.to(memory_format=torch.contiguous_format)
-        if use_e and e is not None:
-            e = e.to(memory_format=torch.contiguous_format)
     v = F.zeros(v_shp, dtype, ctx)
     use_cmp = reduce_op in ["max", "min"]
     arg_u, arg_e = None, None
@@ -247,16 +235,6 @@ def _gspmm(gidx, op, reduce_op, u, e):
     arg_u_nd = to_dgl_nd_for_write(arg_u)
     arg_e_nd = to_dgl_nd_for_write(arg_e)
     if gidx.num_edges(0) > 0:
-        if _is_npu:
-            # u/e are produced on the torch_npu stream (e.g. by a preceding
-            # matmul) and aclrtSynchronizeDevice inside the C++ path does NOT
-            # wait for torch_npu streams — sync here so the SpMM kernel reads
-            # up-to-date inputs.
-            import torch as _th
-            try:
-                _th.npu.synchronize()
-            except Exception:
-                pass
         _CAPI_DGLKernelSpMM(
             gidx,
             op,
@@ -267,15 +245,6 @@ def _gspmm(gidx, op, reduce_op, u, e):
             arg_u_nd,
             arg_e_nd,
         )
-        if _is_npu:
-            # The SpMM kernel runs on the default ACL stream; a stream sync
-            # alone does not give cross-stream memory visibility to PyTorch
-            # readers (L2), so do a device-level barrier here.
-            import torch as _th
-            try:
-                _th.npu.synchronize()
-            except Exception:
-                pass
     # NOTE(zihao): actually we can avoid the following step, because arg_*_nd
     # refers to the data that stores arg_*. After we call _CAPI_DGLKernelSpMM,
     # arg_* should have already been changed. But we found this doesn't work
@@ -409,7 +378,7 @@ def _gspmm_hetero(gidx, op, reduce_op, u_len, u_and_e_tuple):
             list_arg_e_etype[dst_id]
         )
 
-    if gidx.num_edges(0) > 0:
+    if any(gidx.num_edges(etid) > 0 for etid in range(num_etypes)):
         _CAPI_DGLKernelSpMMHetero(
             gidx,
             op,

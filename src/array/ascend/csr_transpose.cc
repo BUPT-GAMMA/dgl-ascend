@@ -15,6 +15,7 @@
 
 #include <dgl/array.h>
 #include "../array_op.h"
+#include "utils.h"
 
 namespace dgl {
 namespace aten {
@@ -22,11 +23,13 @@ namespace impl {
 
 template <>
 CSRMatrix CSRTranspose<kDGLAscend, int32_t>(CSRMatrix csr) {
+  WaitForTorchNPUInputs(csr.indptr->ctx);
   return COOToCSR(COOTranspose(CSRToCOO(csr, false)));
 }
 
 template <>
 CSRMatrix CSRTranspose<kDGLAscend, int64_t>(CSRMatrix csr) {
+  WaitForTorchNPUInputs(csr.indptr->ctx);
   return COOToCSR(COOTranspose(CSRToCOO(csr, false)));
 }
 

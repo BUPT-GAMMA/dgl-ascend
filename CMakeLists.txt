@@ -198,6 +198,9 @@ if(USE_ASCEND)
       list(APPEND DGL_LINKER_LIBS ${ACL_LIB})
     endif()
 
+    # ACLNN casts and their device tensor descriptors.
+    list(APPEND DGL_LINKER_LIBS opapi nnopbase)
+
     # Build AscendC kernel library for all operators
     # Find AscendC cmake directory
     if(EXISTS ${ASCEND_PATH}/compiler/tikcpp/ascendc_kernel_cmake)
@@ -229,7 +232,7 @@ if(USE_ASCEND)
         if(DEFINED ENV{SOC_VERSION})
           set(SOC_VERSION $ENV{SOC_VERSION} CACHE STRING "Ascend SoC version")
         else()
-          set(SOC_VERSION "ascend910b4" CACHE STRING "Ascend SoC version (e.g., ascend910b4 for A2, ascend910_9382 for A3)")
+          set(SOC_VERSION "Ascend950PR_9579" CACHE STRING "Ascend SoC version (e.g., ascend910b4 for A2, ascend910_9382 for A3)")
         endif()
       endif()
       message(STATUS "Using SOC_VERSION: ${SOC_VERSION}")
