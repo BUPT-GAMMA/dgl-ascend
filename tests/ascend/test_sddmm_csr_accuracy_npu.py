@@ -221,7 +221,7 @@ def metadata(operator, case_id, case, idtype, dtype, seed, op):
 @torch.inference_mode()
 def run_accuracy(operator, sparse_format, cases, hetero=False):
     parser = argparse.ArgumentParser(description=f"{operator}: MARE/MERE/RMSE vs CPU float64")
-    parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--device", type=int, default=5)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--chunk-edges", type=int, default=16384)
