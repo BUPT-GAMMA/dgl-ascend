@@ -1225,46 +1225,24 @@ NDArray COOGetRowNNZ(COOMatrix coo, NDArray row) {
 std::pair<NDArray, NDArray> COOGetRowDataAndIndices(
     COOMatrix coo, int64_t row) {
   std::pair<NDArray, NDArray> ret;
-#ifdef DGL_USE_ASCEND
-  if (coo.row->ctx.device_type == kDGLAscend) {
-    ATEN_ID_TYPE_SWITCH(coo.row->dtype, IdType, {
-      ret = impl::COOGetRowDataAndIndices<kDGLAscend, IdType>(coo, row);
-    });
-    return ret;
-  }
-#endif
-  {
-    ATEN_COO_SWITCH(coo, XPU, IdType, "COOGetRowDataAndIndices", {
-      ret = impl::COOGetRowDataAndIndices<XPU, IdType>(coo, row);
-    });
-  }
+  ATEN_XPU_SWITCH_CUDA_ASCEND(
+      coo.row->ctx.device_type, XPU, "COOGetRowDataAndIndices", {
+        ATEN_ID_TYPE_SWITCH(coo.row->dtype, IdType, {
+          ret = impl::COOGetRowDataAndIndices<XPU, IdType>(coo, row);
+        });
+      });
   return ret;
 }
 
 std::vector<NDArray> COOGetDataAndIndices(
     COOMatrix coo, NDArray rows, NDArray cols) {
   std::vector<NDArray> ret;
-  if (coo.row->ctx.device_type == kDGLAscend) {
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    auto coo_row = coo.row.CopyTo(cpu_ctx);
-    auto coo_col = coo.col.CopyTo(cpu_ctx);
-    auto coo_data = coo.data.CopyTo(cpu_ctx);
-    auto rows_cpu = rows.CopyTo(cpu_ctx);
-    auto cols_cpu = cols.CopyTo(cpu_ctx);
-    COOMatrix coo_cpu{coo.num_rows, coo.num_cols,
-                       coo_row, coo_col, coo_data};
+  ATEN_XPU_SWITCH_CUDA_ASCEND(
+      coo.row->ctx.device_type, XPU, "COOGetDataAndIndices", {
     ATEN_ID_TYPE_SWITCH(coo.row->dtype, IdType, {
-      ret = impl::COOGetDataAndIndices<kDGLCPU, IdType>(
-          coo_cpu, rows_cpu, cols_cpu);
-    });
-    for (auto& arr : ret) {
-      arr = arr.CopyTo(rows->ctx);
-    }
-  } else {
-    ATEN_COO_SWITCH(coo, XPU, IdType, "COOGetDataAndIndices", {
       ret = impl::COOGetDataAndIndices<XPU, IdType>(coo, rows, cols);
     });
-  }
+  });
   return ret;
 }
 
@@ -1729,7 +1707,7 @@ void CSRSpMM(
     NDArray ufeat, NDArray efeat, NDArray out, std::vector<NDArray> out_aux) {
   const auto& bcast = CalcBcastOff(op, ufeat, efeat);
 
-  ATEN_XPU_SWITCH_CUDA(csr.indptr->ctx.device_type, XPU, "SpMM", {
+  ATEN_XPU_SWITCH_CUDA_ASCEND(csr.indptr->ctx.device_type, XPU, "SpMM", {
     ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
       ATEN_FLOAT_TYPE_SWITCH_16BITS(out->dtype, Dtype, XPU, "Feature data", {
         SpMMCsr<XPU, IdType, Dtype>(
@@ -1773,7 +1751,7 @@ void COOSpMM(
     NDArray ufeat, NDArray efeat, NDArray out, std::vector<NDArray> out_aux) {
   const auto& bcast = CalcBcastOff(op, ufeat, efeat);
 
-  ATEN_XPU_SWITCH_CUDA(coo.row->ctx.device_type, XPU, "SpMM", {
+  ATEN_XPU_SWITCH_CUDA_ASCEND(coo.row->ctx.device_type, XPU, "SpMM", {
     ATEN_ID_TYPE_SWITCH(coo.row->dtype, IdType, {
       ATEN_FLOAT_TYPE_SWITCH_16BITS(out->dtype, Dtype, XPU, "Feature data", {
         SpMMCoo<XPU, IdType, Dtype>(

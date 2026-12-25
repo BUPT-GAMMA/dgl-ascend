@@ -228,8 +228,8 @@ if include_libs:
 
 # Configure dependencies.
 install_requires = [
-    "torch==2.11.0",
-    "torch_npu==2.11.0",
+    "torch==2.12.0",
+    "torch_npu==2.12.0",
     "networkx>=2.1",
     "numpy>=1.14.0",
     "packaging",

@@ -227,7 +227,7 @@ void SpMMHetero(
   }
   const auto& bcast = CalcBcastOff(op, ufeat_etype0, efeat_etype0);
 
-  ATEN_XPU_SWITCH_CUDA(graph->Context().device_type, XPU, "SpMM", {
+  ATEN_XPU_SWITCH_CUDA_ASCEND(graph->Context().device_type, XPU, "SpMM", {
     ATEN_ID_TYPE_SWITCH(
         graph->DataType(), IdType, {
           ATEN_FLOAT_TYPE_SWITCH_16BITS(
@@ -306,7 +306,7 @@ void SDDMMHetero(
   ATEN_XPU_SWITCH_CUDA_ASCEND(graph->Context().device_type, XPU, "SDDMM", {
     ATEN_ID_TYPE_SWITCH(graph->DataType(), IdType, {
       ATEN_FLOAT_TYPE_SWITCH_16BITS(
-          out[rhs_eid[0]]->dtype, Dtype, XPU, "Feature data", {
+          out[0]->dtype, Dtype, XPU, "Feature data", {
             if (format == SparseFormat::kCSR) {
               std::vector<CSRMatrix> vec_csr;
               for (dgl_type_t etype = 0; etype < graph->NumEdgeTypes();

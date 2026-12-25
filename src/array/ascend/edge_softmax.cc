@@ -30,22 +30,6 @@
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
 #include "edge_softmax_tiling.h"
-// NPU gather kernel (from sddmm_copy_lhs) — replaces CPU IndexSelectND
-// Forward-declare kernel and tiling struct (avoid include conflict with edge_softmax_tiling.h)
-struct SddmmCopyLhsTilingData {
-    uint32_t numNodes;
-    uint32_t nnz;
-    uint32_t featDim;
-    uint32_t blockDim;
-    uint32_t edgesPerCore;
-    uint32_t batchSize;
-    uint32_t dtype;
-    uint32_t featDimAligned;
-    uint32_t ubSize;
-};
-extern "C" uint32_t aclrtlaunch_sddmm_copy_lhs_kernel(
-    uint32_t blockDim, aclrtStream stream,
-    void* feat, void* index, void* out, void* tiling);
 
 #ifndef ACLRT_LAUNCH_KERNEL
 #define ACLRT_LAUNCH_KERNEL(kernel_func) aclrtlaunch_##kernel_func
@@ -57,56 +41,21 @@ extern "C" uint32_t aclrtlaunch_sddmm_copy_lhs_kernel(
     CHECK(e == ACL_SUCCESS) << "Ascend Error, code: " << e; \
   }
 
-static NDArray IndexSelectND(NDArray src, NDArray index, DGLContext ctx) {
-  int64_t n = index->shape[0];
-  int64_t feat_dim = (src->ndim > 1) ? src->shape[1] : 1;
-  int64_t num_nodes = src->shape[0];
-  uint32_t dtype_flag = (src->dtype.bits == 32) ? 0 : 1;
-
-  NDArray idx32 = index;
-  if (idx32->dtype.bits != 32) {
-    DGLContext cpu_ctx{kDGLCPU, 0};
-    NDArray idx_cpu = idx32.CopyTo(cpu_ctx);
-    idx32 = dgl::aten::AsNumBits(idx_cpu, 32).CopyTo(ctx);
+static NDArray GatherEdgeRows(NDArray src, const dgl::aten::CSRMatrix& csc) {
+  const int64_t rows = csc.data->shape[0];
+  const int64_t heads = src->ndim > 1 ? src->shape[1] : 1;
+  NDArray result = NDArray::Empty({rows, heads}, src->dtype, src->ctx);
+  if (src->ndim > 2) {
+    src = src.CreateView({src->shape[0], heads}, src->dtype);
   }
-
-  std::vector<int64_t> out_shape = {n, feat_dim};
-  NDArray ret = NDArray::Empty(out_shape, src->dtype, ctx);
-
-  int64_t coreNum = 0;
-  aclrtGetDeviceInfo(ctx.device_id, ACL_DEV_ATTR_VECTOR_CORE_NUM, &coreNum);
-  if (coreNum <= 0) coreNum = 40;
-
-  SddmmCopyLhsTilingData tiling;
-  tiling.numNodes = static_cast<uint32_t>(num_nodes);
-  tiling.nnz = static_cast<uint32_t>(n);
-  tiling.featDim = static_cast<uint32_t>(feat_dim);
-  tiling.dtype = dtype_flag;
-  tiling.ubSize = 192 * 1024;
-  uint32_t coreNumU32 = static_cast<uint32_t>(coreNum);
-  tiling.blockDim = (tiling.nnz < coreNumU32) ? tiling.nnz : coreNumU32;
-  if (tiling.blockDim == 0) tiling.blockDim = 1;
-  tiling.edgesPerCore = (tiling.nnz + tiling.blockDim - 1) / tiling.blockDim;
-  uint32_t elemSize = (dtype_flag == 0) ? 4 : 2;
-  tiling.featDimAligned = (tiling.featDim * elemSize + 31) / 32 * 32 / elemSize;
-  if (tiling.featDimAligned == 0) tiling.featDimAligned = 32 / elemSize;
-  uint32_t ubAvailable = tiling.ubSize - 2 * 1024;
-  uint32_t batchSize = ubAvailable / (tiling.featDimAligned * elemSize);
-  if (batchSize == 0) batchSize = 1;
-  if (batchSize > 4095) batchSize = 4095;
-  tiling.batchSize = batchSize;
-
-  void* tilingDev = nullptr;
-  ASCEND_CALL(aclrtMalloc(&tilingDev, sizeof(SddmmCopyLhsTilingData), ACL_MEM_MALLOC_HUGE_FIRST));
-  ASCEND_CALL(aclrtMemcpy(tilingDev, sizeof(SddmmCopyLhsTilingData), &tiling,
-                           sizeof(SddmmCopyLhsTilingData), ACL_MEMCPY_HOST_TO_DEVICE));
-  aclrtStream stream = nullptr;
-  aclError err = ACLRT_LAUNCH_KERNEL(sddmm_copy_lhs_kernel)(
-      tiling.blockDim, stream, src->data, idx32->data, ret->data, tilingDev);
-  if (err != ACL_SUCCESS) LOG(FATAL) << "IndexSelectND gather kernel failed: " << err;
-  ASCEND_CALL(aclrtSynchronizeStream(stream));
-  ASCEND_CALL(aclrtFree(tilingDev));
-  return ret;
+  // Read src[csc.data[i]] via the column index and write result[i] in CSC order.
+  const auto empty = dgl::aten::NullArray();
+  const dgl::aten::CSRMatrix gather_csr(
+      csc.num_rows, src->shape[0], csc.indptr, csc.data, empty);
+  constexpr int kDestination = 2;
+  dgl::aten::CSRSDDMM(
+      "copy_lhs", gather_csr, src, empty, result, kDestination, kDestination);
+  return result;
 }
 static void ScatterBackND(NDArray dst, NDArray index, NDArray src, DGLContext ctx) {
   int64_t n = index->shape[0];
@@ -344,7 +293,7 @@ static void EdgeSoftmaxAscendImpl(
     // If has_idx, gather efeat by edge IDs to get CSC-ordered features
     NDArray efeat_used = efeat;
     if (need_remap) {
-      efeat_used = IndexSelectND(efeat, edge_ids, ctx);
+      efeat_used = GatherEdgeRows(efeat, csr_used);
     }
     void* efeat_ptr = efeat_used->data;
     void* indptr_ptr = const_cast<void*>(static_cast<const void*>(csr_used.indptr->data));
@@ -383,8 +332,8 @@ static void EdgeSoftmaxAscendImpl(
     NDArray out_used = out;
     NDArray sds_used = sds;
     if (need_remap) {
-      out_used = IndexSelectND(out, edge_ids, ctx);
-      sds_used = IndexSelectND(sds, edge_ids, ctx);
+      out_used = GatherEdgeRows(out, csr_used);
+      sds_used = GatherEdgeRows(sds, csr_used);
     }
     void* out_ptr = out_used->data;
     void* indptr_ptr = const_cast<void*>(static_cast<const void*>(csr_used.indptr->data));

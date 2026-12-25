@@ -198,6 +198,9 @@ if(USE_ASCEND)
       list(APPEND DGL_LINKER_LIBS ${ACL_LIB})
     endif()
 
+    # ACLNN casts and their device tensor descriptors.
+    list(APPEND DGL_LINKER_LIBS opapi nnopbase)
+
     # Build AscendC kernel library for all operators
     # Find AscendC cmake directory
     if(EXISTS ${ASCEND_PATH}/compiler/tikcpp/ascendc_kernel_cmake)
