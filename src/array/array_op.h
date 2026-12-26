@@ -99,6 +99,10 @@ int64_t CSRGetRowNNZ(CSRMatrix csr, int64_t row);
 template <DGLDeviceType XPU, typename IdType>
 runtime::NDArray CSRGetRowNNZ(CSRMatrix csr, runtime::NDArray row);
 
+#ifdef DGL_USE_ASCEND
+void CheckAscendDegreeIds(const IdArray& ids, int64_t num_rows);
+#endif
+
 template <DGLDeviceType XPU, typename IdType>
 runtime::NDArray CSRGetRowColumnIndices(CSRMatrix csr, int64_t row);
 

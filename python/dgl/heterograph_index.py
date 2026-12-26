@@ -657,7 +657,10 @@ class HeteroGraphIndex(ObjectBase):
         Tensor
             The edge ids.
         """
-        edge_array = _CAPI_DGLHeteroOutEdges_2(self, int(etype), F.to_dgl_nd(v))
+        if type(v) is int:
+            edge_array = _CAPI_DGLHeteroOutEdges_1(self, int(etype), v)
+        else:
+            edge_array = _CAPI_DGLHeteroOutEdges_2(self, int(etype), F.to_dgl_nd(v))
         src = F.from_dgl_nd(edge_array(0))
         dst = F.from_dgl_nd(edge_array(1))
         eid = F.from_dgl_nd(edge_array(2))
@@ -699,6 +702,10 @@ class HeteroGraphIndex(ObjectBase):
         eid = F.from_dgl_nd(edge_array(2))
         return src, dst, eid
 
+    def in_degree(self, etype, v):
+        """Return the in-degree of one destination node as a Python integer."""
+        return _CAPI_DGLHeteroInDegree(self, int(etype), int(v))
+
     def in_degrees(self, etype, v):
         """Return the in degrees of the nodes.
 
@@ -720,7 +727,11 @@ class HeteroGraphIndex(ObjectBase):
             _CAPI_DGLHeteroInDegrees(self, int(etype), F.to_dgl_nd(v))
         )
 
-    def out_degrees(self, etype, v):
+    def out_degree(self, etype, v):
+        """Return the out-degree of one source node as a Python integer."""
+        return _CAPI_DGLHeteroOutDegree(self, int(etype), int(v))
+
+    def out_degrees(self, etype, v, check_ids=False):
         """Return the out degrees of the nodes.
 
         Assume that node_type(v) == src_type(etype). Thus, the ntype argument is omitted.
@@ -731,6 +742,8 @@ class HeteroGraphIndex(ObjectBase):
             Edge type
         v : Tensor
             The nodes.
+        check_ids : bool
+            Check user-supplied Ascend node IDs before querying degrees.
 
         Returns
         -------
@@ -738,7 +751,7 @@ class HeteroGraphIndex(ObjectBase):
             The out degree array.
         """
         return F.from_dgl_nd(
-            _CAPI_DGLHeteroOutDegrees(self, int(etype), F.to_dgl_nd(v))
+            _CAPI_DGLHeteroOutDegrees(self, int(etype), F.to_dgl_nd(v), check_ids)
         )
 
     def adjacency_matrix(self, etype, transpose, ctx):
