@@ -3504,13 +3504,27 @@ class DGLGraph(object):
         edges
         in_edges
         """
-        u = utils.prepare_tensor(self, u, "u")
         srctype, _, _ = self.to_canonical_etype(etype)
-        if F.as_scalar(F.sum(self.has_nodes(u, ntype=srctype), dim=0)) != len(
-            u
-        ):
-            raise DGLError("u contains invalid node IDs")
+        scalar_npu = type(u) is int and F.device_type(self.device) == "npu"
+        if scalar_npu:
+            if u < 0:
+                raise DGLError("All IDs must be non-negative integers.")
+            if u >= self.num_src_nodes(srctype):
+                raise DGLError("u contains invalid node IDs")
+        else:
+            u = utils.prepare_tensor(self, u, "u")
+            if F.as_scalar(F.sum(self.has_nodes(u, ntype=srctype), dim=0)) != len(
+                u
+            ):
+                raise DGLError("u contains invalid node IDs")
         src, dst, eid = self._graph.out_edges(self.get_etype_id(etype), u)
+        if scalar_npu:
+            # A single CSR row may alias graph storage. Keep public edge
+            # arrays independent, as in the batched out_edges path.
+            if form in ("uv", "all"):
+                dst = F.clone(dst)
+            if form in ("eid", "all"):
+                eid = F.clone(eid)
         if form == "all":
             return src, dst, eid
         elif form == "uv":
@@ -3669,21 +3683,21 @@ class DGLGraph(object):
         --------
         out_degrees
         """
-        dsttype = self.to_canonical_etype(etype)[2]
+        etype = self.to_canonical_etype(etype)
+        dsttype = etype[2]
         etid = self.get_etype_id(etype)
+        # Avoid creating a one-element device tensor for a host scalar.
+        if (
+            type(v) is int
+            and F.device_type(self.device) == "npu"
+            and 0 <= v < self.num_dst_nodes(dsttype)
+        ):
+            return self._graph.in_degree(etid, v)
         if is_all(v):
-            v = self.dstnodes(dsttype)
-        v_tensor = utils.prepare_tensor(self, v, "v")
+            v_tensor = self.dstnodes(dsttype)
+        else:
+            v_tensor = utils.prepare_tensor(self, v, "v")
         deg = self._graph.in_degrees(etid, v_tensor)
-        if str(deg.device).startswith("npu"):
-            # On Ascend the first in_degrees call on a freshly materialized
-            # graph (e.g. after LapPE/reconstruction) can return corrupt
-            # values (all-zeros or a wrong degree sum); the second call is
-            # always correct. Retry defensively. Use this etype's edge count
-            # (not the whole graph) so multi-etype graphs don't always retry.
-            if self._graph.num_edges(etid) > 0 and deg.numel() > 0:
-                if bool((deg == 0).all()) or int(deg.sum()) != self._graph.num_edges(etid):
-                    deg = self._graph.in_degrees(etid, v_tensor)
         if isinstance(v, numbers.Integral):
             return F.as_scalar(deg)
         else:
@@ -3754,16 +3768,29 @@ class DGLGraph(object):
         --------
         in_degrees
         """
-        srctype = self.to_canonical_etype(etype)[0]
+        etype = self.to_canonical_etype(etype)
+        srctype = etype[0]
         etid = self.get_etype_id(etype)
-        if is_all(u):
-            u = self.srcnodes(srctype)
-        u_tensor = utils.prepare_tensor(self, u, "u")
-        if F.as_scalar(
-            F.sum(self.has_nodes(u_tensor, ntype=srctype), dim=0)
-        ) != len(u_tensor):
-            raise DGLError("u contains invalid node IDs")
-        deg = self._graph.out_degrees(etid, utils.prepare_tensor(self, u, "u"))
+        on_npu = F.device_type(self.device) == "npu"
+        if type(u) is int and on_npu:
+            if u < 0:
+                raise DGLError("All IDs must be non-negative integers.")
+            if u >= self.num_src_nodes(srctype):
+                raise DGLError("u contains invalid node IDs")
+            return self._graph.out_degree(etid, u)
+        all_nodes = is_all(u)
+        if all_nodes:
+            u_tensor = self.srcnodes(srctype)
+        else:
+            u_tensor = utils.prepare_tensor(self, u, "u")
+            # Ascend checks both bounds before launching the degree kernel.
+            if not on_npu and F.as_scalar(
+                F.sum(self.has_nodes(u_tensor, ntype=srctype), dim=0)
+            ) != len(u_tensor):
+                raise DGLError("u contains invalid node IDs")
+        deg = self._graph.out_degrees(
+            etid, u_tensor, check_ids=on_npu and not all_nodes
+        )
         if isinstance(u, numbers.Integral):
             return F.as_scalar(deg)
         else:

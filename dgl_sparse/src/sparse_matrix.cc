@@ -7,6 +7,7 @@
 #include <sparse/dgl_headers.h>
 // clang-format on
 
+#include <c10/core/impl/VirtualGuardImpl.h>
 #include <c10/util/Logging.h>
 #include <sparse/elementwise_op.h>
 #include <sparse/sparse_matrix.h>
@@ -124,47 +125,64 @@ c10::intrusive_ptr<SparseMatrix> SparseMatrix::FromDiag(
   return SparseMatrix::FromDiagPointer(diag, value, shape);
 }
 
-c10::intrusive_ptr<SparseMatrix> SparseMatrix::IndexSelect(
-    int64_t dim, torch::Tensor ids) {
-  auto id_array = TorchTensorToDGLArray(ids);
-  bool rowwise = dim == 0;
-  auto csr = rowwise ? this->CSRPtr() : this->CSCPtr();
-  auto slice_csr = dgl::aten::CSRSliceRows(CSRToOldDGLCSR(csr), id_array);
-  auto slice_value =
-      this->value().index_select(0, DGLArrayToTorchTensor(slice_csr.data));
-  // To prevent potential errors in future conversions to the COO format,
-  // where this array might be used as an initialization array for
-  // constructing COO representations, it is necessary to clear this array.
-  slice_csr.data = dgl::aten::NullArray();
-  auto ret = CSRFromOldDGLCSR(slice_csr);
+namespace {
+
+void WaitForNPU(const c10::Device& device) {
+  if (device.type() == c10::DeviceType::PrivateUse1) {
+    c10::impl::VirtualGuardImpl(device.type()).synchronizeDevice(device.index());
+  }
+}
+
+template <typename... Selection>
+c10::intrusive_ptr<SparseMatrix> SelectRows(
+    const std::shared_ptr<CSR>& csr, const torch::Tensor& value,
+    bool rowwise, const Selection&... selection) {
+  auto input = CSRToOldDGLCSR(csr);
+  // A scalar ID per nonzero in CSR order can travel with its column. Other
+  // values (including features with gradients) need the position map below.
+  const bool copy_ids =
+      value.device().type() == c10::DeviceType::PrivateUse1 &&
+      !csr->value_indices.has_value() && value.dim() == 1 &&
+      value.scalar_type() == csr->indptr.scalar_type() &&
+      (value.scalar_type() == torch::kInt32 ||
+       value.scalar_type() == torch::kInt64);
+  if (copy_ids) input.data = TorchTensorToDGLArray(value);
+
+  // torch_npu queues the CSR and row ID clones on a different stream from
+  // DGL's ACL kernels. Finish their writes before handing the buffers to DGL.
+  WaitForNPU(value.device());
+  auto slice = dgl::aten::CSRSliceRows(input, selection...);
+  auto selected = DGLArrayToTorchTensor(slice.data);
+  if (!copy_ids) {
+    selected = value.index_select(0, selected);
+    // The positions use DGL-owned storage. Keep it alive until Gather finishes.
+    WaitForNPU(value.device());
+  }
+  // Values are already in slice order. Clear the permutation for COO conversion.
+  slice.data = dgl::aten::NullArray();
+  auto ret = CSRFromOldDGLCSR(slice);
   if (rowwise) {
     return SparseMatrix::FromCSRPointer(
-        ret, slice_value, {ret->num_rows, ret->num_cols});
-  } else {
-    return SparseMatrix::FromCSCPointer(
-        ret, slice_value, {ret->num_cols, ret->num_rows});
+        ret, selected, {ret->num_rows, ret->num_cols});
   }
+  return SparseMatrix::FromCSCPointer(
+      ret, selected, {ret->num_cols, ret->num_rows});
+}
+
+}  // namespace
+
+c10::intrusive_ptr<SparseMatrix> SparseMatrix::IndexSelect(
+    int64_t dim, torch::Tensor ids) {
+  const bool rowwise = dim == 0;
+  auto csr = rowwise ? this->CSRPtr() : this->CSCPtr();
+  return SelectRows(csr, value(), rowwise, TorchTensorToDGLArray(ids));
 }
 
 c10::intrusive_ptr<SparseMatrix> SparseMatrix::RangeSelect(
     int64_t dim, int64_t start, int64_t end) {
-  bool rowwise = dim == 0;
+  const bool rowwise = dim == 0;
   auto csr = rowwise ? this->CSRPtr() : this->CSCPtr();
-  auto slice_csr = dgl::aten::CSRSliceRows(CSRToOldDGLCSR(csr), start, end);
-  auto slice_value =
-      this->value().index_select(0, DGLArrayToTorchTensor(slice_csr.data));
-  // To prevent potential errors in future conversions to the COO format,
-  // where this array might be used as an initialization array for
-  // constructing COO representations, it is necessary to clear this array.
-  slice_csr.data = dgl::aten::NullArray();
-  auto ret = CSRFromOldDGLCSR(slice_csr);
-  if (rowwise) {
-    return SparseMatrix::FromCSRPointer(
-        ret, slice_value, {ret->num_rows, ret->num_cols});
-  } else {
-    return SparseMatrix::FromCSCPointer(
-        ret, slice_value, {ret->num_cols, ret->num_rows});
-  }
+  return SelectRows(csr, value(), rowwise, start, end);
 }
 
 c10::intrusive_ptr<SparseMatrix> SparseMatrix::Sample(
