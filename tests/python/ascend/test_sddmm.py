@@ -140,6 +140,19 @@ class TestSDDMM:
         actual = gsddmm(g, "dot", lhs.to(dev), rhs.to(dev))
         torch.testing.assert_close(actual.cpu(), expected)
 
+    @pytest.mark.parametrize("sparse_format", ["coo", "csr"])
+    def test_sddmm_dot_cancellation(self, sparse_format):
+        g = dgl.graph(([0, 0, 0, 0], [0, 1, 2, 3])).formats(sparse_format).to(dev)
+        lhs = torch.ones(4, 64)
+        rhs = torch.ones(4, 64)
+        rhs[:, 32:] = -1
+        # The two halves cancel except for one FP32 ulp at 1.
+        eps = torch.finfo(torch.float32).eps
+        rhs[:, 0] = torch.tensor([1 + eps, float("inf"), -float("inf"), float("nan")])
+        actual = gsddmm(g, "dot", lhs.to(dev), rhs.to(dev))
+        expected = (lhs.double() * rhs.double()).sum(-1, keepdim=True).float()
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
     def test_sddmm_bipartite(self):
         """SDDMM on bipartite graph."""
         g = make_bipartite(num_src=10, num_dst=12)
