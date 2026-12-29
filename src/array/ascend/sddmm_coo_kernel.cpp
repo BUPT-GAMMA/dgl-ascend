@@ -652,11 +652,7 @@ private:
     SDDMMCooOp operation_;
     uint32_t dotReduceLength_, dotGroupStride_, tileDotOutElements, dotFeatureCount_, dotFeatureStride_;
     DotReduction dotReduction_;
-<<<<<<< HEAD
     AscendC::TBuf<AscendC::TPosition::VECCALC> dotOutBuf_, dotTempBuf_, dotSplitBuf_;
-=======
-    AscendC::TBuf<AscendC::TPosition::VECCALC> dotOutBuf_, dotTempBuf_;
->>>>>>> origin/950PR
     int32_t dotVectorToScalarEvent_, dotScalarToMte3Event_;
 };
 
