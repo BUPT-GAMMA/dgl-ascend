@@ -77,6 +77,9 @@ public:
             }
             tileDotOutElements = tileEdgeNum_ * AlignedFeature(dotFeatureCount_);
             pipe.InitBuffer(dotOutBuf_, COOBufferNum * tileDotOutElements * sizeof(float));
+            if (UseSplitDot()) {
+                pipe.InitBuffer(dotSplitBuf_, DotSplitBytes(tileEdgeNum_ * localFeatureStride_, tileDotOutElements));
+            }
             if (dotReduction_ != DotReduction::Scalar && dotReduceLength_ > COODotReduceRepeatFloats) {
                 const uint32_t tempRowBytes = Align32((localFeatureStride_ / FloatsPerBlock) * sizeof(float));
                 pipe.InitBuffer(dotTempBuf_, tileEdgeNum_ * tempRowBytes);
@@ -142,7 +145,17 @@ public:
             auto resultTile = outTile;
             if (OperationIsDot()) {
                 resultTile = dotOutBuf_.Get<float>()[bufferSlot * tileDotOutElements];
-                DotReduce(resultTile, outTile, tileEdgeCount);
+                if (UseSplitDot()) {
+                    auto high = dotSplitBuf_.Get<float>();
+                    AscendC::LocalTensor<float> residualSum = high[DotSplitElements(tileEdgeNum_ * localFeatureStride_)];
+                    SplitDotProducts(high, outTile, residualSum.ReinterpretCast<uint8_t>(), tileEdgeCount * localFeatureStride_);
+                    DotReduce(resultTile, high, tileEdgeCount);
+                    DotReduce(residualSum, outTile, tileEdgeCount);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Add(resultTile, resultTile, residualSum, tileEdgeCount * dotFeatureStride_);
+                } else {
+                    DotReduce(resultTile, outTile, tileEdgeCount);
+                }
             }
             if (OperationIsDot() && dotReduction_ == DotReduction::Scalar) {
                 AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(dotScalarToMte3Event_);
@@ -492,6 +505,45 @@ private:
     static constexpr uint32_t FloatsPerBlock = COOBlockBytes / sizeof(float);
     enum class DotReduction { Scalar, Strided, Packed };
 
+    // 长向量相消时，分开归约乘积的高位和余量，减少求和中的舍入误差。
+    static constexpr uint32_t dotSplitMinLength = 32;
+
+    // CompareScalar 按 64 个 FP32 元素生成掩码，掩码空间随后复用为余量和。
+    __aicore__ inline uint32_t DotSplitElements(uint32_t count) {
+        return (count + 63) / 64 * 64;
+    }
+
+    __aicore__ inline uint32_t DotSplitBytes(uint32_t count, uint32_t outputElements) {
+        const uint32_t maskBytes = (count + 255) / 256 * 32;
+        const uint32_t outputBytes = outputElements * sizeof(float);
+        return DotSplitElements(count) * sizeof(float) + (maskBytes > outputBytes ? maskBytes : outputBytes);
+    }
+
+    __aicore__ inline void SplitDotProducts(
+        const AscendC::LocalTensor<float>& high, const AscendC::LocalTensor<float>& products,
+        const AscendC::LocalTensor<uint8_t>& finite, uint32_t count) {
+        // 非有限值完整保留在余量中，避免 inf - inf 产生 NaN。
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Abs(high, products, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::CompareScalar(finite, high, 3.402823466e38f, AscendC::CMPMODE::LE, DotSplitElements(count));
+        AscendC::PipeBarrier<PIPE_V>();
+
+        // 截断尾数的低 12 位，保留符号、指数和 12 位有效数字。
+        constexpr uint32_t lowBits = 12;
+        auto bits = high.ReinterpretCast<uint32_t>();
+        AscendC::ShiftRight(bits, products.ReinterpretCast<uint32_t>(), lowBits, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::ShiftLeft(bits, bits, lowBits, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Select(high, finite, high, 0.0f, AscendC::SELMODE::VSEL_TENSOR_SCALAR_MODE, count);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Sub(products, products, high, count);
+    }
+
+    __aicore__ inline bool UseSplitDot() const {
+        return dotReduction_ != DotReduction::Scalar && dotReduceLength_ >= dotSplitMinLength;
+    }
 
     // 同时归约多行。group 是该和在输出行中的列号，输入从当前组的第一个乘积开始。
     template <bool Packed>
@@ -600,7 +652,7 @@ private:
     SDDMMCooOp operation_;
     uint32_t dotReduceLength_, dotGroupStride_, tileDotOutElements, dotFeatureCount_, dotFeatureStride_;
     DotReduction dotReduction_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> dotOutBuf_, dotTempBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> dotOutBuf_, dotTempBuf_, dotSplitBuf_;
     int32_t dotVectorToScalarEvent_, dotScalarToMte3Event_;
 };
 

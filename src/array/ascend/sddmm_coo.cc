@@ -41,6 +41,20 @@ const Launch Fp32Launchers[2][36] = {
 #undef SDDMMCOO_F32_I32
 #undef SDDMMCOO_F32_I64
 
+// 长向量相消时，分开归约乘积的高位和余量，减少求和中的舍入误差。
+constexpr uint32_t dotSplitMinLength = 32;
+
+// CompareScalar 按 64 个 FP32 元素生成掩码，掩码空间随后复用为余量和。
+uint32_t DotSplitElements(uint32_t count) {
+  return (count + 63) / 64 * 64;
+}
+
+uint32_t DotSplitBytes(uint32_t count, uint32_t outputElements) {
+  const uint32_t maskBytes = (count + 255) / 256 * 32;
+  const uint32_t outputBytes = outputElements * sizeof(float);
+  return DotSplitElements(count) * sizeof(float) + (maskBytes > outputBytes ? maskBytes : outputBytes);
+}
+
 uint64_t Align32(uint64_t bytes) { return (bytes + 31) / 32 * 32; }
 
 void* DataPtr(const NDArray& array) {
@@ -65,10 +79,15 @@ uint64_t CalcRequiredBytes(const SDDMMCooTilingData& tiling, uint64_t features, 
   if (is_dot) {
     const uint64_t groups = tiling.outFeatureSize / reduce_size;
     bytes += buffer_num * edges * Align32(groups * element_bytes);
-    // WholeReduceSum 超过一个 repeat 时，暂存每批的部分和。
     const bool group_starts_aligned = groups == 1 || tiling.dotGroupStride % elements_per_block == 0;
-    if (reduce_size > COODotReduceRepeatFloats && group_starts_aligned && features / elements_per_block <= 255) {
-      bytes += edges * Align32(features / elements_per_block * element_bytes);
+    if (group_starts_aligned && features / elements_per_block <= 255) {
+      if (reduce_size >= dotSplitMinLength) {
+        // 高位乘积和余量的归约结果，跨双缓冲槽复用。
+        bytes += DotSplitBytes(edges * features, edges * Align32(groups * element_bytes) / element_bytes);
+      }
+      if (reduce_size > COODotReduceRepeatFloats) {
+        bytes += edges * Align32(features / elements_per_block * element_bytes);
+      }
     }
   }
   return bytes;
