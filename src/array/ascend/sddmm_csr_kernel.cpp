@@ -172,6 +172,7 @@ public:
             auto resultTile = outTile;
             if (OperationIsDot()) {
                 resultTile = dotOutBuf_.Get<float>()[bufferSlot * tileDotOutElements];
+<<<<<<< HEAD
                 if (UseSplitDot()) {
                     auto high = dotSplitBuf_.Get<float>();
                     AscendC::LocalTensor<float> residualSum = high[DotSplitElements(tileEdgeNum_ * localFeatureStride_)];
@@ -183,6 +184,9 @@ public:
                 } else {
                     DotReduce(resultTile, outTile, tileEdgeCount);
                 }
+=======
+                DotReduce(resultTile, outTile, tileEdgeCount);
+>>>>>>> origin/950PR
             }
             if (OperationIsDot() && dotReduction_ == DotReduction::Scalar) {
                 AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(dotScalarToMte3Event_);
@@ -527,6 +531,7 @@ private:
     static constexpr uint32_t FloatsPerBlock = CSRBlockBytes / sizeof(float);
     enum class DotReduction { Scalar, Strided, Packed };
 
+<<<<<<< HEAD
     // 长向量相消时，分开归约乘积的高位和余量，减少求和中的舍入误差。
     static constexpr uint32_t dotSplitMinLength = 32;
 
@@ -566,6 +571,8 @@ private:
     __aicore__ inline bool UseSplitDot() const {
         return dotReduction_ != DotReduction::Scalar && dotReduceLength_ >= dotSplitMinLength;
     }
+=======
+>>>>>>> origin/950PR
 
     // 同时归约多行。group 是该和在输出行中的列号，输入从当前组的第一个乘积开始。
     template <bool Packed>
@@ -674,7 +681,11 @@ private:
     SDDMMCsrOp operation_;
     uint32_t dotReduceLength_, dotGroupStride_, tileDotOutElements, dotFeatureCount_, dotFeatureStride_;
     DotReduction dotReduction_;
+<<<<<<< HEAD
     AscendC::TBuf<AscendC::TPosition::VECCALC> dotOutBuf_, dotTempBuf_, dotSplitBuf_;
+=======
+    AscendC::TBuf<AscendC::TPosition::VECCALC> dotOutBuf_, dotTempBuf_;
+>>>>>>> origin/950PR
     int32_t dotVectorToScalarEvent_, dotScalarToMte3Event_;
 };
 
