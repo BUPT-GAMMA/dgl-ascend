@@ -61,9 +61,9 @@ void CheckAcl(aclError error, const char* operation) {
 // Ensure the COO matrix carries an explicit data array. When the COO has no
 // explicit data, Ascend COOToCSR (coo2csr.cc) renumbers the CSR data array in
 // CSR-sorted order instead of carrying the original COO edge positions. This
-// breaks eid semantics for downstream ops (COOGetRowDataAndIndices /
-// COOSliceRows / COOSliceMatrix) whose results depend on eid == original COO
-// position.
+// breaks eid semantics for downstream CSR-composed ops (COOSliceRows /
+// COOSliceMatrix) whose results depend on eid == original COO position.  The
+// native COOGetRowDataAndIndices V2 path below does not use this helper.
 //
 // Mirrors the CPU COOSort_/COOToCSR convention (coo_sort.cc:157-158,
 // coo2csr.cc:184-188): when there is no data, materialize Range(0, nnz) as the

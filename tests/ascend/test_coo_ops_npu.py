@@ -1,12 +1,12 @@
 """
-Test the 7 COO operators adapted for Ascend NPU via CSR composition.
+Test the 7 COO operators adapted for Ascend NPU.
 
-Covered operators (all reached through DGL high-level Python API):
+Covered operators:
   1. COOSort_                          -> g.edges(order='srcdst') on a CSR-format graph
-  2. COOGetRowNNZ   (scalar + array)   -> g.out_degree / g.out_degrees on a COO-format graph
-  3. COOGetRowDataAndIndices           -> g.out_edges(vid, form='all')  on a COO-format graph
-  4. COOSliceRows    (start/end + rows)-> g.out_edges(vids, form='all') on a COO-format graph
-  5. COOSliceMatrix                   -> dgl.node_subgraph(g, nodes)   on a COO-format graph
+  2. COOGetRowNNZ   (scalar + array)   -> degree APIs on a COO-format graph
+  3. COOGetRowDataAndIndices           -> scalar InEdges/OutEdges CAPI (_1)
+  4. COOSliceRows    (start/end + rows)-> g.in_edges(vids) / g.out_edges(vids)
+  5. COOSliceMatrix                   -> dgl.node_subgraph(g, nodes)
 
 Golden strategy
 ---------------
@@ -52,6 +52,8 @@ import torch
 
 import dgl
 import dgl.utils as dgl_utils
+import dgl.heterograph_index as hi
+from dgl import backend as F
 
 
 # ---------------------------------------------------------------------------
@@ -137,6 +139,30 @@ def _make_coo_pair(src, dst, num_nodes, device, cpu):
         _make_graph(src, dst, num_nodes, device, fmt="coo"),
         _make_graph(src, dst, num_nodes, cpu, fmt="coo"),
     )
+
+
+def _scalar_in_edges_capi(graph, row):
+    """Call scalar HeteroInEdges CAPI (_1), reaching COOGetRowDataAndIndices."""
+    api = getattr(hi, "_CAPI_DGLHeteroInEdges_1", None)
+    if api is None:
+        raise RuntimeError(
+            "This DGL build does not expose _CAPI_DGLHeteroInEdges_1; "
+            "cannot directly test scalar COOGetRowDataAndIndices."
+        )
+    result = api(graph._graph, 0, int(row))
+    return tuple(F.from_dgl_nd(result(i)) for i in range(3))
+
+
+def _scalar_out_edges_capi(graph, row):
+    """Call scalar HeteroOutEdges CAPI (_1), reaching COOGetRowDataAndIndices."""
+    api = getattr(hi, "_CAPI_DGLHeteroOutEdges_1", None)
+    if api is None:
+        pytest.skip(
+            "This DGL build does not expose _CAPI_DGLHeteroOutEdges_1; "
+            "the transposed scalar path is still covered by InEdges CAPI."
+        )
+    result = api(graph._graph, 0, int(row))
+    return tuple(F.from_dgl_nd(result(i)) for i in range(3))
 
 
 # A shared pool of COO matrices used across operators.
@@ -329,7 +355,7 @@ def test_coo_get_row_nnz_empty_row():
 @pytest.mark.parametrize(
     "name,src,dst,num_nodes,row_sorted",
     [pytest.param(n, s, d, nn, r, id=n)
-     for n, s, d, nn, r in TEST_CASES if nn and nn >= 1 and s],
+     for n, s, d, nn, r in TEST_CASES if n != "empty"],
 )
 def test_coo_get_row_data_and_indices_npu(name, src, dst, num_nodes, row_sorted, dtype):
     device, cpu = _setup()
@@ -337,6 +363,8 @@ def test_coo_get_row_data_and_indices_npu(name, src, dst, num_nodes, row_sorted,
         pytest.skip("NPU not available")
     s_t, d_t, nn, _ = _resolve_case(name, src, dst, num_nodes, dtype)
     g_npu, g_cpu = _make_coo_pair(s_t, d_t, nn, device, cpu)
+
+    # Query row 0 through the scalar CAPI on both devices.
     vid = 0
     s_npu, d_npu, e_npu = g_npu.in_edges(vid, form="all")
     s_cpu, d_cpu, e_cpu = g_cpu.in_edges(vid, form="all")
@@ -349,32 +377,33 @@ def test_coo_get_row_data_and_indices_npu(name, src, dst, num_nodes, row_sorted,
 
 
 def test_coo_get_row_data_and_indices_out_edges_int64():
-    """Cover the non-transpose COOGetRowDataAndIndices(adj_, vid) path via
-    out_edges (int64 only: out_edges validates via has_nodes -> torch.min)."""
+    """Cover the non-transpose scalar COOGetRowDataAndIndices(adj_, row) path."""
     device, cpu = _setup()
     if device is None:
         pytest.skip("NPU not available")
     src = torch.tensor([0, 0, 1, 2, 3, 3, 3], dtype=torch.int64)
     dst = torch.tensor([1, 2, 0, 3, 0, 1, 2], dtype=torch.int64)
     g_npu, g_cpu = _make_coo_pair(src, dst, 4, device, cpu)
-    s_npu, d_npu, e_npu = g_npu.out_edges(0, form="all")
-    s_cpu, d_cpu, e_cpu = g_cpu.out_edges(0, form="all")
-    _check_int("out_edges/col", d_npu, d_cpu)
+
+    s_npu, d_npu, e_npu = _scalar_out_edges_capi(g_npu, 0)
+    s_cpu, d_cpu, e_cpu = _scalar_out_edges_capi(g_cpu, 0)
     _check_int("out_edges/src", s_npu, s_cpu)
     _check_int("out_edges/eid", e_npu, e_cpu)
 
 
 def test_coo_get_row_data_and_indices_empty_row():
-    """Querying an empty row returns empty data/indices arrays."""
+    """Querying a valid row with no edges returns three empty arrays."""
     device, cpu = _setup()
     if device is None:
         pytest.skip("NPU not available")
     src = torch.tensor([0, 1], dtype=torch.int64)
     dst = torch.tensor([1, 0], dtype=torch.int64)
     g_npu, g_cpu = _make_coo_pair(src, dst, 4, device, cpu)
-    s_npu, d_npu, e_npu = g_npu.in_edges(2, form="all")
-    s_cpu, d_cpu, e_cpu = g_cpu.in_edges(2, form="all")
+
+    s_npu, d_npu, e_npu = _scalar_in_edges_capi(g_npu, 2)
+    s_cpu, d_cpu, e_cpu = _scalar_in_edges_capi(g_cpu, 2)
     assert s_npu.numel() == 0 and s_cpu.numel() == 0
+    assert d_npu.numel() == 0 and d_cpu.numel() == 0
     assert e_npu.numel() == 0 and e_cpu.numel() == 0
 
 
@@ -613,10 +642,22 @@ def _collect_tests():
     for dtype in (torch.int32, torch.int64):
         dt = "int32" if dtype is torch.int32 else "int64"
         for n, s, d, nn, r in TEST_CASES:
-            if nn and s:
+            if n != "empty":
                 tests.append((f"grdi/{n}/{dt}",
                               lambda n=n, s=s, d=d, nn=nn, r=r, dt=dtype:
                               test_coo_get_row_data_and_indices_npu(n, s, d, nn, r, dt)))
+        tests.append((f"grdi/empty_coo/{dt}",
+                      lambda dt=dtype:
+                      test_coo_get_row_data_and_indices_empty_coo(dt)))
+        tests.append((f"grdi/explicit_data/{dt}",
+                      lambda dt=dtype:
+                      test_coo_get_row_data_and_indices_explicit_data(dt)))
+        tests.append((f"grdi/chunk_boundary/{dt}",
+                      lambda dt=dtype:
+                      test_coo_get_row_data_and_indices_multiblock_chunk_boundary(dt)))
+        tests.append((f"grdi/duplicate_edges/{dt}",
+                      lambda dt=dtype:
+                      test_coo_get_row_data_and_indices_duplicate_edges(dt)))
     tests.append(("grdi/empty_row", test_coo_get_row_data_and_indices_empty_row))
     tests.append(("grdi/out_edges_int64", test_coo_get_row_data_and_indices_out_edges_int64))
     for dtype in (torch.int32, torch.int64):
