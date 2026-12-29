@@ -18,6 +18,7 @@
 #ifdef DGL_USE_ASCEND
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
+#include "../array/array_op.h"
 #endif
 #include "./heterograph.h"
 #include "unit_graph.h"
@@ -400,13 +401,6 @@ DGL_REGISTER_GLOBAL("heterograph_index._CAPI_DGLHeteroInDegrees")
       dgl_type_t etype = args[1];
       IdArray vids = args[2];
       *rv = hg->InDegrees(etype, vids);
-#ifdef DGL_USE_ASCEND
-      // Stream-scoped flush so the degree tensor is visible to PyTorch
-      // readers launched later (e.g. `(deg == 0).any()`).
-      if (vids.defined() && vids->ctx.device_type == kDGLAscend) {
-        aclrtSynchronizeStream(nullptr);
-      }
-#endif
     });
 
 DGL_REGISTER_GLOBAL("heterograph_index._CAPI_DGLHeteroOutDegree")
@@ -422,14 +416,14 @@ DGL_REGISTER_GLOBAL("heterograph_index._CAPI_DGLHeteroOutDegrees")
       HeteroGraphRef hg = args[0];
       dgl_type_t etype = args[1];
       IdArray vids = args[2];
-      *rv = hg->OutDegrees(etype, vids);
 #ifdef DGL_USE_ASCEND
-      // Stream-scoped flush so the degree tensor is visible to PyTorch
-      // readers launched later.
-      if (vids.defined() && vids->ctx.device_type == kDGLAscend) {
-        aclrtSynchronizeStream(nullptr);
+      if (vids->ctx.device_type == kDGLAscend && args.size() > 3 &&
+          static_cast<bool>(args[3])) {
+        const auto src = hg->GetEndpointTypes(etype).first;
+        aten::impl::CheckAscendDegreeIds(vids, hg->NumVertices(src));
       }
 #endif
+      *rv = hg->OutDegrees(etype, vids);
     });
 
 DGL_REGISTER_GLOBAL("heterograph_index._CAPI_DGLHeteroGetAdj")

@@ -580,36 +580,30 @@ bool CSRHasDuplicate(CSRMatrix csr) {
 int64_t CSRGetRowNNZ(CSRMatrix csr, int64_t row) {
   CHECK(row >= 0 && row < csr.num_rows) << "Invalid row index: " << row;
   int64_t ret = 0;
-#ifdef DGL_USE_ASCEND
-  if (csr.indptr->ctx.device_type == kDGLAscend) {
-    ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
-      ret = impl::CSRGetRowNNZ<kDGLAscend, IdType>(csr, row);
-    });
-  } else
-#endif
-  {
-    ATEN_CSR_SWITCH_CUDA(csr, XPU, IdType, "CSRGetRowNNZ", {
-      ret = impl::CSRGetRowNNZ<XPU, IdType>(csr, row);
-    });
-  }
+  ATEN_XPU_SWITCH_CUDA_ASCEND(
+      csr.indptr->ctx.device_type, XPU, "CSRGetRowNNZ", {
+        ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
+          ret = impl::CSRGetRowNNZ<XPU, IdType>(csr, row);
+        });
+      });
   return ret;
 }
 
-NDArray CSRGetRowNNZ(CSRMatrix csr, NDArray row) {
+NDArray CSRGetRowNNZ(CSRMatrix csr, NDArray rows) {
   NDArray ret;
-  CHECK_SAME_DTYPE(csr.indices, row);
-#ifdef DGL_USE_ASCEND
-  if (csr.indptr->ctx.device_type == kDGLAscend) {
-    ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
-      ret = impl::CSRGetRowNNZ<kDGLAscend, IdType>(csr, row);
-    });
-  } else
-#endif
-  {
-    ATEN_CSR_SWITCH_CUDA_UVA(csr, row, XPU, IdType, "CSRGetRowNNZ", {
-      ret = impl::CSRGetRowNNZ<XPU, IdType>(csr, row);
-    });
+  auto device = csr.indptr->ctx.device_type;
+  // CUDA UVA dispatches on the queries. Ascend requires both arrays to
+  // reside on the same device and checks them in the implementation.
+  if (device != kDGLAscend) {
+    CHECK_SAME_DTYPE(csr.indices, rows);
+    CHECK_VALID_CONTEXT(csr.indices, rows);
+    device = rows->ctx.device_type;
   }
+  ATEN_XPU_SWITCH_CUDA_ASCEND(device, XPU, "CSRGetRowNNZ", {
+    ATEN_ID_TYPE_SWITCH(csr.indptr->dtype, IdType, {
+      ret = impl::CSRGetRowNNZ<XPU, IdType>(csr, rows);
+    });
+  });
   return ret;
 }
 
